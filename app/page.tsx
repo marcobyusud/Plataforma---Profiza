@@ -1,69 +1,391 @@
-import Image from "next/image";
+"use client"
+
+import * as React from "react"
+import Link from "next/link"
+import {
+  ChevronRight,
+  CircleDollarSign,
+  Download,
+  PackageCheck,
+  RefreshCcw,
+  ShoppingBag,
+  Users,
+} from "lucide-react"
+import { toast } from "sonner"
+import { AppSidebar } from "@/components/layout/app-sidebar"
+import {
+  ProfizaDashboardChart,
+  type RevenuePoint,
+} from "@/components/profiza/dashboard-chart"
+import { ProfizaMetricCard } from "@/components/profiza/metric-card"
+import { ProfizaStatusBadge } from "@/components/profiza/status-badge"
+import { ProfizaEmptyState } from "@/components/profiza/empty-state"
+import { ProfizaErrorState } from "@/components/profiza/error-state"
+import { ProfizaLoadingState } from "@/components/profiza/loading-state"
+import type { ProfizaOrderSummary } from "@/components/profiza/order-card"
+import { Avatar, AvatarFallback } from "@/components/ui/avatar"
+import { Button } from "@/components/ui/button"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import {
+  SidebarInset,
+  SidebarProvider,
+  SidebarTrigger,
+} from "@/components/ui/sidebar"
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table"
+import { useAuth } from "@/hooks/use-auth"
+import { useRealtimeEvents } from "@/hooks/use-realtime"
+import { apiFetch } from "@/lib/api-client"
+import { formatBRL, formatRelativeTime, getInitials } from "@/lib/utils/format"
+
+interface ReportResponse {
+  period: { preset: string; label: string }
+  kpis: {
+    grossRevenueCents: number
+    netRevenueCents: number
+    revenueComparison: { change: string; trend: "up" | "down" }
+    ordersCount: number
+    ordersComparison: { change: string; trend: "up" | "down" }
+    activeCustomersCount: number
+    deliveredItemsCount: number
+    avgTicketCents: number
+  }
+  dailySeries: RevenuePoint[]
+  statusCounts: Record<string, number>
+}
+
+const PRESET_LABELS: Record<string, string> = {
+  today: "Hoje",
+  yesterday: "Ontem",
+  "7d": "Últimos 7 dias",
+  "30d": "Últimos 30 dias",
+  this_month: "Este mês",
+}
 
 export default function Home() {
+  const { user } = useAuth()
+  const [preset, setPreset] = React.useState("7d")
+  const [report, setReport] = React.useState<ReportResponse | null>(null)
+  const [recentOrders, setRecentOrders] = React.useState<ProfizaOrderSummary[]>([])
+  const [loading, setLoading] = React.useState(true)
+  const [error, setError] = React.useState<string | null>(null)
+
+  const loadData = React.useCallback(async () => {
+    try {
+      const [rep, ord] = await Promise.all([
+        apiFetch<ReportResponse>(`/api/reports?preset=${preset}`),
+        apiFetch<{ items: ProfizaOrderSummary[] }>("/api/orders?pageSize=6"),
+      ])
+      setError(null)
+      setReport(rep)
+      setRecentOrders(ord.items)
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Não foi possível carregar o painel do PostgreSQL."
+      )
+    } finally {
+      setLoading(false)
+    }
+  }, [preset])
+
+  React.useEffect(() => {
+    let cancelled = false
+    Promise.resolve().then(() => {
+      if (!cancelled) void loadData()
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [loadData])
+
+  useRealtimeEvents((ev) => {
+    if (ev.type.startsWith("order.") || ev.type === "payment.updated") {
+      void loadData()
+    }
+  }, Boolean(user))
+
+  const [todayFormatted, setTodayFormatted] = React.useState("")
+  React.useEffect(() => {
+    const id = setTimeout(() => {
+      setTodayFormatted(
+        new Intl.DateTimeFormat("pt-BR", {
+          weekday: "long",
+          day: "numeric",
+          month: "long",
+        }).format(new Date())
+      )
+    }, 0)
+    return () => clearTimeout(id)
+  }, [])
+
+  const statusCounts = report?.statusCounts ?? {}
+  const activeStatuses = [
+    { label: "Novo", count: statusCounts.NEW ?? 0, color: "bg-blue-500" },
+    {
+      label: "Confirmado / Preparo",
+      count: (statusCounts.CONFIRMED ?? 0) + (statusCounts.PREPARING ?? 0),
+      color: "bg-amber-500",
+    },
+    { label: "Pronto", count: statusCounts.READY ?? 0, color: "bg-emerald-500" },
+    {
+      label: "Saiu para entrega",
+      count: statusCounts.OUT_FOR_DELIVERY ?? 0,
+      color: "bg-violet-500",
+    },
+  ]
+  const totalStatusCount = Math.max(
+    1,
+    activeStatuses.reduce((sum, s) => sum + s.count, 0)
+  )
+
+  const handleExport = () => {
+    window.open(`/api/reports?preset=${preset}&format=csv`, "_blank")
+    toast.success("Exportando relatório CSV...")
+  }
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert h-5 w-[100px]"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the{" "}
-            <code className="rounded bg-black/[.06] px-1.5 py-0.5 font-mono text-[0.9em] dark:bg-white/[.08]">
-              page.tsx
-            </code>{" "}
-            file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
+    <SidebarProvider>
+      <AppSidebar />
+      <SidebarInset className="min-w-0 bg-background">
+        <header className="sticky top-0 z-10 flex h-16 items-center justify-between border-b bg-background/95 px-4 backdrop-blur sm:px-6">
+          <div className="flex items-center gap-2">
+            <SidebarTrigger className="md:hidden" />
+            <div>
+              <p className="text-sm font-semibold">Visão geral</p>
+              <p className="hidden text-xs capitalize text-muted-foreground sm:block">
+                {todayFormatted}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <Select
+              value={preset}
+              onValueChange={(val) => setPreset(val ?? "7d")}
             >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
+              <SelectTrigger className="h-9 w-36">
+                <SelectValue>{PRESET_LABELS[preset] ?? preset}</SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                {Object.entries(PRESET_LABELS).map(([k, v]) => (
+                  <SelectItem key={k} value={k}>
+                    {v}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Button
+              variant="outline"
+              size="icon"
+              className="size-9"
+              onClick={() => void loadData()}
+              aria-label="Atualizar dados"
             >
-              Learning
-            </a>{" "}
-            center.
-          </p>
-        </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert h-[14px] w-4"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
-      </main>
-    </div>
-  );
+              <RefreshCcw className="size-4" />
+            </Button>
+            <Button size="sm" className="h-9 gap-2" onClick={handleExport}>
+              <Download className="size-4" />
+              <span className="hidden sm:inline">Exportar relatório</span>
+            </Button>
+          </div>
+        </header>
+
+        <main className="mx-auto w-full max-w-[1440px] px-4 py-6 sm:px-6 lg:px-8">
+          <section className="mb-6">
+            <p className="text-xs font-medium uppercase tracking-[0.08em] text-muted-foreground">
+              Dashboard · {user?.tenantName || "Profiza"}
+            </p>
+            <h1 className="mt-1 text-[22px] font-semibold tracking-tight">
+              Olá, {user?.name?.split(" ")[0] || "equipe"}
+            </h1>
+          </section>
+
+          {error ? (
+            <ProfizaErrorState description={error} onRetry={() => void loadData()} />
+          ) : (
+            <>
+              <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                <ProfizaMetricCard
+                  label="Receita bruta"
+                  value={formatBRL(report?.kpis.grossRevenueCents ?? 0)}
+                  change={report?.kpis.revenueComparison.change}
+                  trend={report?.kpis.revenueComparison.trend}
+                  icon={CircleDollarSign}
+                  loading={loading}
+                />
+                <ProfizaMetricCard
+                  label="Pedidos válidos"
+                  value={String(report?.kpis.ordersCount ?? 0)}
+                  change={report?.kpis.ordersComparison.change}
+                  trend={report?.kpis.ordersComparison.trend}
+                  icon={ShoppingBag}
+                  loading={loading}
+                />
+                <ProfizaMetricCard
+                  label="Clientes cadastrados"
+                  value={String(report?.kpis.activeCustomersCount ?? 0)}
+                  change={`Ticket ${formatBRL(report?.kpis.avgTicketCents ?? 0)}`}
+                  comparisonLabel="médio no período"
+                  trend="up"
+                  icon={Users}
+                  loading={loading}
+                />
+                <ProfizaMetricCard
+                  label="Itens vendidos"
+                  value={String(report?.kpis.deliveredItemsCount ?? 0)}
+                  change={`Líq. ${formatBRL(report?.kpis.netRevenueCents ?? 0)}`}
+                  comparisonLabel="após taxas/estornos"
+                  trend="up"
+                  icon={PackageCheck}
+                  loading={loading}
+                />
+              </section>
+
+              <section className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.65fr)_minmax(280px,0.75fr)]">
+                <Card className="rounded-[8px] ring-border shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+                  <CardHeader className="flex-row items-start justify-between">
+                    <div>
+                      <CardTitle>Receita</CardTitle>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        Receita diária real · {report?.period.label || PRESET_LABELS[preset]}
+                      </p>
+                    </div>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-xs text-primary"
+                      render={<Link href="/reports" />}
+                    >
+                      Análise completa
+                    </Button>
+                  </CardHeader>
+                  <CardContent>
+                    <ProfizaDashboardChart data={report?.dailySeries ?? []} />
+                  </CardContent>
+                </Card>
+
+                <Card className="rounded-[8px] ring-border shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+                  <CardHeader>
+                    <CardTitle>Status dos pedidos</CardTitle>
+                  </CardHeader>
+                  <CardContent className="space-y-5">
+                    {activeStatuses.map((row) => (
+                      <div key={row.label}>
+                        <div className="mb-2 flex items-center justify-between text-xs">
+                          <span className="font-medium">{row.label}</span>
+                          <span className="text-muted-foreground">
+                            {row.count} {row.count === 1 ? "pedido" : "pedidos"}
+                          </span>
+                        </div>
+                        <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+                          <div
+                            className={`h-full rounded-full ${row.color}`}
+                            style={{
+                              width: `${Math.round((row.count / totalStatusCount) * 100)}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </CardContent>
+                </Card>
+              </section>
+
+              <Card className="mt-4 overflow-hidden rounded-[8px] ring-border shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+                <CardHeader className="flex-row items-center justify-between">
+                  <div>
+                    <CardTitle>Pedidos recentes</CardTitle>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      Últimas movimentações registradas no PostgreSQL
+                    </p>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="gap-1 text-primary"
+                    render={<Link href="/orders" />}
+                  >
+                    Ver todos <ChevronRight className="size-4" />
+                  </Button>
+                </CardHeader>
+                <CardContent className="px-0 pb-0">
+                  {loading ? (
+                    <div className="p-4">
+                      <ProfizaLoadingState rows={4} />
+                    </div>
+                  ) : recentOrders.length === 0 ? (
+                    <div className="p-4">
+                      <ProfizaEmptyState
+                        icon={ShoppingBag}
+                        title="Nenhum pedido registrado ainda"
+                        description="Crie um pedido manual ou compartilhe o link do E-Cardápio para começar a vender."
+                      />
+                    </div>
+                  ) : (
+                    <Table>
+                      <TableHeader>
+                        <TableRow className="hover:bg-transparent">
+                          <TableHead className="pl-6">Pedido</TableHead>
+                          <TableHead>Cliente</TableHead>
+                          <TableHead className="hidden md:table-cell">Itens</TableHead>
+                          <TableHead>Status</TableHead>
+                          <TableHead className="hidden sm:table-cell">Horário</TableHead>
+                          <TableHead className="pr-6 text-right">Total</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {recentOrders.map((order) => (
+                          <TableRow key={order.id}>
+                            <TableCell className="pl-6 font-medium">
+                              {order.code}
+                            </TableCell>
+                            <TableCell>
+                              <div className="flex items-center gap-2">
+                                <Avatar className="size-7">
+                                  <AvatarFallback className="bg-secondary text-[10px] font-semibold">
+                                    {getInitials(order.customerName)}
+                                  </AvatarFallback>
+                                </Avatar>
+                                <span className="font-medium">{order.customerName}</span>
+                              </div>
+                            </TableCell>
+                            <TableCell className="hidden text-muted-foreground md:table-cell">
+                              {order.items.reduce((s, i) => s + i.quantity, 0)} itens
+                            </TableCell>
+                            <TableCell>
+                              <ProfizaStatusBadge status={order.status} />
+                            </TableCell>
+                            <TableCell className="hidden text-muted-foreground sm:table-cell">
+                              {formatRelativeTime(order.createdAt)}
+                            </TableCell>
+                            <TableCell className="pr-6 text-right font-semibold">
+                              {formatBRL(order.totalCents)}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  )}
+                </CardContent>
+              </Card>
+            </>
+          )}
+        </main>
+      </SidebarInset>
+    </SidebarProvider>
+  )
 }

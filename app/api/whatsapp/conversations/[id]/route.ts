@@ -8,6 +8,7 @@ import {
   sendConversationMessage,
 } from "@/lib/services/whatsapp.service"
 import { handleApiError } from "@/lib/errors"
+import { mediaUrlSchema } from "@/lib/utils/media-validation"
 
 export async function GET(
   req: NextRequest,
@@ -26,7 +27,7 @@ export async function GET(
 const sendSchema = z.object({
   content: z.string().max(4000).default(""),
   messageType: z.nativeEnum(MessageType).optional(),
-  mediaUrl: z.string().max(500).nullable().optional(),
+  mediaUrl: mediaUrlSchema,
   mediaMimeType: z.string().max(120).nullable().optional(),
   mediaFilename: z.string().max(200).nullable().optional(),
   templateName: z.string().max(120).nullable().optional(),

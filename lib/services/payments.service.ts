@@ -196,7 +196,7 @@ export async function listPayments(
       : {}),
   }
 
-  const [total, payments, allTenantPayments] = await Promise.all([
+  const [total, payments, groupedTotals] = await Promise.all([
     prisma.payment.count({ where }),
     prisma.payment.findMany({
       where,
@@ -210,9 +210,10 @@ export async function listPayments(
         refunds: { orderBy: { createdAt: "desc" } },
       },
     }),
-    prisma.payment.findMany({
+    prisma.payment.groupBy({
+      by: ["status"],
       where: { tenantId },
-      select: { status: true, amount: true, feeAmount: true, refundedAmount: true },
+      _sum: { amount: true, feeAmount: true, refundedAmount: true },
     }),
   ])
 
@@ -221,15 +222,21 @@ export async function listPayments(
   let refundedCents = 0
   let feesCents = 0
 
-  for (const p of allTenantPayments) {
-    const amt = decimalToCents(p.amount)
-    const fee = decimalToCents(p.feeAmount)
-    const ref = decimalToCents(p.refundedAmount)
-    if (p.status === PaymentStatus.APPROVED || p.status === PaymentStatus.PARTIALLY_REFUNDED) {
+  for (const grp of groupedTotals) {
+    const amt = decimalToCents(grp._sum.amount)
+    const fee = decimalToCents(grp._sum.feeAmount)
+    const ref = decimalToCents(grp._sum.refundedAmount)
+    if (
+      grp.status === PaymentStatus.APPROVED ||
+      grp.status === PaymentStatus.PARTIALLY_REFUNDED
+    ) {
       grossCents += amt
       feesCents += fee
     }
-    if (p.status === PaymentStatus.PENDING || p.status === PaymentStatus.PROCESSING) {
+    if (
+      grp.status === PaymentStatus.PENDING ||
+      grp.status === PaymentStatus.PROCESSING
+    ) {
       pendingCents += amt
     }
     refundedCents += ref
@@ -309,10 +316,10 @@ export async function createCharge(
     input.idempotencyKey?.trim() ||
     `charge_${actor.tenantId}_${input.orderId}_${input.method}_${Date.now()}`
 
-  const existingByKey = await prisma.payment.findUnique({
-    where: { idempotencyKey },
+  const existingByKey = await prisma.payment.findFirst({
+    where: { tenantId: actor.tenantId, idempotencyKey },
   })
-  if (existingByKey && existingByKey.tenantId === actor.tenantId) {
+  if (existingByKey) {
     return { payment: existingByKey, deduplicated: true }
   }
 
@@ -330,13 +337,7 @@ export async function createCharge(
     throw new ValidationError("O valor do pedido deve ser maior que zero.")
   }
 
-  const provider =
-    input.provider ??
-    (input.method === PaymentMethod.CASH ||
-    input.method === PaymentMethod.ON_DELIVERY ||
-    input.method === PaymentMethod.ON_PICKUP
-      ? PaymentProvider.MANUAL
-      : PaymentProvider.MANUAL)
+  const provider = input.provider ?? PaymentProvider.MANUAL
 
   let externalId: string | null = null
   let pixQrCode: string | null = null
@@ -353,37 +354,75 @@ export async function createCharge(
     }
 
     if (provider === PaymentProvider.MERCADO_PAGO) {
-      const mpBody = {
-        transaction_amount: Number((amountCents / 100).toFixed(2)),
-        description: `Pedido ${order.code} - ${actor.tenantName}`,
-        payment_method_id: input.method === PaymentMethod.PIX ? "pix" : undefined,
-        external_reference: order.id,
-        payer: {
-          email: input.payerEmail || order.customer?.email || "cliente@profiza.com.br",
-        },
+      if (input.method === PaymentMethod.PIX) {
+        const mpBody = {
+          transaction_amount: Number((amountCents / 100).toFixed(2)),
+          description: `Pedido ${order.code} - ${actor.tenantName}`,
+          payment_method_id: "pix",
+          external_reference: order.id,
+          payer: {
+            email: input.payerEmail || order.customer?.email || "cliente@profiza.com.br",
+          },
+        }
+        const res = await fetch("https://api.mercadopago.com/v1/payments", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${config.accessToken}`,
+            "X-Idempotency-Key": idempotencyKey,
+          },
+          body: JSON.stringify(mpBody),
+          signal: AbortSignal.timeout(10_000),
+        })
+        const data = (await res.json()) as Record<string, unknown>
+        if (!res.ok) {
+          logger.warn("Mercado Pago Pix charge failed", { status: res.status, orderId: order.id })
+          throw new ValidationError(
+            `Mercado Pago recusou a criação da cobrança Pix (HTTP ${res.status}). Verifique as credenciais.`
+          )
+        }
+        externalId = String(data.id ?? "")
+        const poi = (data.point_of_interaction as Record<string, Record<string, string>> | undefined)?.transaction_data
+        pixQrCode = poi?.qr_code_base64 ?? null
+        pixCopyPaste = poi?.qr_code ?? null
+        checkoutUrl = poi?.ticket_url ?? null
+        rawMetadata = { providerStatus: data.status }
+      } else {
+        // Card / Checkout Pro link via Mercado Pago Preferences API
+        const prefBody = {
+          items: [
+            {
+              title: `Pedido ${order.code} - ${actor.tenantName}`,
+              quantity: 1,
+              currency_id: "BRL",
+              unit_price: Number((amountCents / 100).toFixed(2)),
+            },
+          ],
+          external_reference: order.id,
+          payer: {
+            email: input.payerEmail || order.customer?.email || "cliente@profiza.com.br",
+          },
+        }
+        const res = await fetch("https://api.mercadopago.com/checkout/preferences", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${config.accessToken}`,
+          },
+          body: JSON.stringify(prefBody),
+          signal: AbortSignal.timeout(10_000),
+        })
+        const data = (await res.json()) as Record<string, unknown>
+        if (!res.ok) {
+          logger.warn("Mercado Pago Checkout Pro failed", { status: res.status, orderId: order.id })
+          throw new ValidationError(
+            `Mercado Pago recusou a criação do link de pagamento (HTTP ${res.status}).`
+          )
+        }
+        externalId = String(data.id ?? "")
+        checkoutUrl = String(data.init_point ?? data.sandbox_init_point ?? "") || null
+        rawMetadata = { preferenceId: externalId }
       }
-      const res = await fetch("https://api.mercadopago.com/v1/payments", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${config.accessToken}`,
-          "X-Idempotency-Key": idempotencyKey,
-        },
-        body: JSON.stringify(mpBody),
-      })
-      const data = (await res.json()) as Record<string, unknown>
-      if (!res.ok) {
-        logger.warn("Mercado Pago charge failed", { status: res.status, orderId: order.id })
-        throw new ValidationError(
-          `Mercado Pago recusou a criação da cobrança (HTTP ${res.status}). Verifique as credenciais.`
-        )
-      }
-      externalId = String(data.id ?? "")
-      const poi = (data.point_of_interaction as Record<string, Record<string, string>> | undefined)?.transaction_data
-      pixQrCode = poi?.qr_code_base64 ?? null
-      pixCopyPaste = poi?.qr_code ?? null
-      checkoutUrl = poi?.ticket_url ?? null
-      rawMetadata = { providerStatus: data.status }
     } else if (provider === PaymentProvider.PAGARME) {
       const authHeader = Buffer.from(`${config.accessToken}:`).toString("base64")
       const pmBody = {
@@ -404,7 +443,14 @@ export async function createCharge(
           {
             payment_method: input.method === PaymentMethod.PIX ? "pix" : "checkout",
             amount: amountCents,
-            ...(input.method === PaymentMethod.PIX ? { pix: { expires_in: 1800 } } : {}),
+            ...(input.method === PaymentMethod.PIX
+              ? { pix: { expires_in: 1800 } }
+              : {
+                  checkout: {
+                    expires_in: 1800,
+                    accepted_payment_methods: ["credit_card", "pix"],
+                  },
+                }),
           },
         ],
       }
@@ -416,6 +462,7 @@ export async function createCharge(
           "Idempotency-Key": idempotencyKey,
         },
         body: JSON.stringify(pmBody),
+        signal: AbortSignal.timeout(10_000),
       })
       const data = (await res.json()) as Record<string, unknown>
       if (!res.ok) {
@@ -426,10 +473,13 @@ export async function createCharge(
       }
       externalId = String(data.id ?? "")
       const charges = data.charges as Array<Record<string, unknown>> | undefined
+      const checkouts = data.checkouts as Array<Record<string, string>> | undefined
+      const firstChargeId = charges?.[0]?.id ? String(charges[0].id) : null
       const lastTx = charges?.[0]?.last_transaction as Record<string, string> | undefined
       pixQrCode = lastTx?.qr_code_url ?? null
       pixCopyPaste = lastTx?.qr_code ?? null
-      rawMetadata = { providerStatus: data.status }
+      checkoutUrl = checkouts?.[0]?.payment_url ?? null
+      rawMetadata = { providerStatus: data.status, chargeId: firstChargeId }
     }
   }
 
@@ -482,10 +532,40 @@ export async function createCharge(
  * Authoritative webhook confirmation — validates HMAC-SHA256 signature and
  * deduplicates events so forged or replayed webhooks never approve payments.
  */
+function verifyMercadoPagoSignature(params: {
+  signatureHeader: string
+  secret: string
+  dataId: string
+  requestId: string | null
+  rawBody: string
+}): boolean {
+  // Support Mercado Pago's official `ts=...,v1=...` manifest signature
+  if (params.signatureHeader.includes("v1=") && params.signatureHeader.includes("ts=")) {
+    const parts = Object.fromEntries(
+      params.signatureHeader.split(",").map((kv) => {
+        const idx = kv.indexOf("=")
+        return idx === -1
+          ? [kv.trim(), ""]
+          : [kv.slice(0, idx).trim(), kv.slice(idx + 1).trim()]
+      })
+    )
+    const ts = parts.ts
+    const v1 = parts.v1
+    if (!ts || !v1) return false
+    const manifestParts = [`id:${params.dataId}`]
+    if (params.requestId) manifestParts.push(`request-id:${params.requestId}`)
+    manifestParts.push(`ts:${ts}`)
+    const manifest = `${manifestParts.join(";")};`
+    return verifyHmacSha256(manifest, params.secret, v1, "")
+  }
+  return verifyHmacSha256(params.rawBody, params.secret, params.signatureHeader)
+}
+
 export async function processPaymentWebhook(input: {
   provider: "MERCADO_PAGO" | "PAGARME"
   rawBody: string
   signatureHeader: string | null
+  requestIdHeader?: string | null
   payload: Record<string, unknown>
 }) {
   const providerEnum =
@@ -493,29 +573,73 @@ export async function processPaymentWebhook(input: {
       ? PaymentProvider.MERCADO_PAGO
       : PaymentProvider.PAGARME
 
+  const payloadData = (input.payload.data as Record<string, unknown> | undefined) ?? {}
+  const dataOrder = (payloadData.order as Record<string, unknown> | undefined) ?? {}
+
   const externalEventId = String(
-    input.payload.id ||
-      (input.payload.data as Record<string, unknown> | undefined)?.id ||
-      ""
+    input.payload.id || payloadData.id || ""
   )
   const externalPaymentId = String(
-    (input.payload.data as Record<string, unknown> | undefined)?.id ||
+    dataOrder.id ||
+      payloadData.id ||
       input.payload.payment_id ||
       input.payload.order_id ||
       ""
   )
-  const rawStatus = String(
-    (input.payload.data as Record<string, unknown> | undefined)?.status ||
-      input.payload.status ||
-      input.payload.action ||
-      ""
+  let rawStatus = String(
+    payloadData.status || input.payload.status || input.payload.action || ""
   ).toLowerCase()
 
   if (!externalEventId || !externalPaymentId) {
     throw new ValidationError("Payload de webhook de pagamento incompleto.")
   }
 
-  // Deduplication check
+  const payment = await prisma.payment.findFirst({
+    where: {
+      provider: providerEnum,
+      OR: [
+        { externalId: externalPaymentId },
+        ...(payloadData.id ? [{ externalId: String(payloadData.id) }] : []),
+      ],
+    },
+  })
+
+  // Resolve tenant webhook secret & accessToken
+  let webhookSecret =
+    input.provider === "MERCADO_PAGO"
+      ? process.env.MERCADO_PAGO_WEBHOOK_SECRET || ""
+      : process.env.PAGARME_WEBHOOK_SECRET || ""
+  let accessToken = ""
+
+  if (payment) {
+    const { config } = await loadProviderConfig(payment.tenantId, providerEnum)
+    if (config.webhookSecret) webhookSecret = config.webhookSecret
+    if (config.accessToken) accessToken = config.accessToken
+  }
+
+  // Validate HMAC signature BEFORE recording WebhookEvent (prevents deduplication poisoning!)
+  const signatureValid =
+    Boolean(webhookSecret) &&
+    Boolean(input.signatureHeader) &&
+    (input.provider === "MERCADO_PAGO"
+      ? verifyMercadoPagoSignature({
+          signatureHeader: input.signatureHeader || "",
+          secret: webhookSecret,
+          dataId: String(payloadData.id || externalPaymentId),
+          requestId: input.requestIdHeader ?? null,
+          rawBody: input.rawBody,
+        })
+      : verifyHmacSha256(input.rawBody, webhookSecret, input.signatureHeader || ""))
+
+  if (!signatureValid) {
+    logger.warn("Payment webhook signature rejected", {
+      provider: input.provider,
+      externalEventId,
+    })
+    throw new ValidationError("Assinatura do webhook de pagamento inválida ou ausente.")
+  }
+
+  // Deduplication check ONLY after cryptographic signature verification
   const duplicate = await prisma.webhookEvent.findUnique({
     where: {
       provider_externalEventId: {
@@ -524,63 +648,76 @@ export async function processPaymentWebhook(input: {
       },
     },
   })
-  if (duplicate) {
+  if (duplicate?.processed) {
     return { processed: false, deduplicated: true }
   }
 
-  const payment = await prisma.payment.findFirst({
-    where: { provider: providerEnum, externalId: externalPaymentId },
-  })
-
-  // Resolve tenant webhook secret
-  let webhookSecret =
-    input.provider === "MERCADO_PAGO"
-      ? process.env.MERCADO_PAGO_WEBHOOK_SECRET || ""
-      : process.env.PAGARME_WEBHOOK_SECRET || ""
-
-  if (payment) {
-    const { config } = await loadProviderConfig(payment.tenantId, providerEnum)
-    if (config.webhookSecret) webhookSecret = config.webhookSecret
-  }
-
-  const signatureValid =
-    Boolean(webhookSecret) &&
-    Boolean(input.signatureHeader) &&
-    verifyHmacSha256(input.rawBody, webhookSecret, input.signatureHeader || "")
-
-  await prisma.webhookEvent.create({
-    data: {
-      tenantId: payment?.tenantId ?? null,
-      provider: input.provider,
-      externalEventId,
-      eventType: String(input.payload.type || input.payload.action || "payment.updated"),
-      signatureValid,
-      processed: false,
-      payloadJson: input.payload as Prisma.InputJsonValue,
-    },
-  })
-
-  if (!signatureValid) {
-    throw new ValidationError("Assinatura do webhook de pagamento inválida ou ausente.")
+  if (!duplicate) {
+    await prisma.webhookEvent.create({
+      data: {
+        tenantId: payment?.tenantId ?? null,
+        provider: input.provider,
+        externalEventId,
+        eventType: String(input.payload.type || input.payload.action || "payment.updated"),
+        signatureValid: true,
+        processed: false,
+        payloadJson: input.payload as Prisma.InputJsonValue,
+      },
+    })
   }
 
   if (!payment) {
     return { processed: false, reason: "PAYMENT_NOT_FOUND" }
   }
 
+  // For real Mercado Pago webhooks (`action: "payment.updated"`), fetch authoritative status from API
+  if (
+    input.provider === "MERCADO_PAGO" &&
+    !["approved", "paid", "rejected", "cancelled", "canceled", "refunded"].includes(rawStatus) &&
+    accessToken &&
+    payloadData.id
+  ) {
+    try {
+      const mpRes = await fetch(
+        `https://api.mercadopago.com/v1/payments/${encodeURIComponent(String(payloadData.id))}`,
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          signal: AbortSignal.timeout(10_000),
+        }
+      )
+      if (mpRes.ok) {
+        const mpData = (await mpRes.json()) as { status?: string }
+        if (mpData.status) {
+          rawStatus = mpData.status.toLowerCase()
+        }
+      }
+    } catch (err) {
+      logger.warn("Failed to fetch Mercado Pago payment status", {
+        paymentId: payment.id,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
   let nextStatus: PaymentStatus | null = null
   let nextOrderPayStatus: OrderPaymentStatus | null = null
 
-  if (["approved", "paid", "payment.paid", "succeeded"].includes(rawStatus)) {
+  if (
+    ["approved", "paid", "payment.paid", "charge.paid", "order.paid", "succeeded"].includes(
+      rawStatus
+    )
+  ) {
     nextStatus = PaymentStatus.APPROVED
     nextOrderPayStatus = OrderPaymentStatus.PAID
-  } else if (["rejected", "failed", "payment.failed"].includes(rawStatus)) {
+  } else if (
+    ["rejected", "failed", "payment.failed", "charge.payment_failed"].includes(rawStatus)
+  ) {
     nextStatus = PaymentStatus.REJECTED
     nextOrderPayStatus = OrderPaymentStatus.FAILED
-  } else if (["cancelled", "canceled"].includes(rawStatus)) {
+  } else if (["cancelled", "canceled", "charge.canceled", "order.canceled"].includes(rawStatus)) {
     nextStatus = PaymentStatus.CANCELLED
     nextOrderPayStatus = OrderPaymentStatus.CANCELLED
-  } else if (["refunded"].includes(rawStatus)) {
+  } else if (["refunded", "charge.refunded"].includes(rawStatus)) {
     nextStatus = PaymentStatus.REFUNDED
     nextOrderPayStatus = OrderPaymentStatus.REFUNDED
   }
@@ -676,38 +813,113 @@ export async function refundPayment(
   paymentId: string,
   input: { amountCents?: number; reason: string }
 ) {
-  const existing = await prisma.payment.findFirst({
+  const precheck = await prisma.payment.findFirst({
     where: { id: paymentId, tenantId: actor.tenantId },
   })
-  if (!existing) throw new NotFoundError("Pagamento não encontrado.")
+  if (!precheck) throw new NotFoundError("Pagamento não encontrado.")
 
   if (
-    existing.status !== PaymentStatus.APPROVED &&
-    existing.status !== PaymentStatus.PARTIALLY_REFUNDED
+    precheck.status !== PaymentStatus.APPROVED &&
+    precheck.status !== PaymentStatus.PARTIALLY_REFUNDED
   ) {
     throw new ValidationError("Apenas pagamentos aprovados podem ser estornados.")
   }
 
-  const totalCents = decimalToCents(existing.amount)
-  const alreadyRefunded = decimalToCents(existing.refundedAmount)
-  const remainingCents = totalCents - alreadyRefunded
-  const refundCents = input.amountCents ?? remainingCents
-
-  if (refundCents <= 0 || refundCents > remainingCents) {
+  const preRemaining =
+    decimalToCents(precheck.amount) - decimalToCents(precheck.refundedAmount)
+  const requestedCents = input.amountCents ?? preRemaining
+  if (requestedCents <= 0 || requestedCents > preRemaining) {
     throw new ValidationError(
-      `Valor de estorno inválido. Máximo disponível: R$ ${(remainingCents / 100).toFixed(2)}.`
+      `Valor de estorno inválido. Máximo disponível: R$ ${(preRemaining / 100).toFixed(2)}.`
     )
   }
 
-  const nextRefunded = alreadyRefunded + refundCents
-  const fullyRefunded = nextRefunded >= totalCents
+  // Dispatch real refund to external gateway when charge is linked to MP or Pagar.me
+  let externalRefundId: string | null = null
+  if (precheck.provider !== PaymentProvider.MANUAL && precheck.externalId) {
+    const { configured, config } = await loadProviderConfig(
+      actor.tenantId,
+      precheck.provider
+    )
+    if (!configured || !config.accessToken) {
+      throw new ValidationError(
+        `Credenciais do provedor ${precheck.provider} ausentes para processar estorno online.`
+      )
+    }
+    if (precheck.provider === PaymentProvider.MERCADO_PAGO) {
+      const mpRes = await fetch(
+        `https://api.mercadopago.com/v1/payments/${encodeURIComponent(precheck.externalId)}/refunds`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${config.accessToken}`,
+          },
+          body: JSON.stringify({
+            amount: Number((requestedCents / 100).toFixed(2)),
+          }),
+          signal: AbortSignal.timeout(10_000),
+        }
+      )
+      const mpData = (await mpRes.json().catch(() => ({}))) as Record<string, unknown>
+      if (!mpRes.ok) {
+        throw new ValidationError(
+          `Mercado Pago recusou o estorno (HTTP ${mpRes.status}).`
+        )
+      }
+      externalRefundId = mpData.id ? String(mpData.id) : null
+    } else if (precheck.provider === PaymentProvider.PAGARME) {
+      const meta = (precheck.rawMetadataJson as Record<string, unknown> | null) ?? {}
+      const chargeId = String(meta.chargeId || precheck.externalId)
+      const authHeader = Buffer.from(`${config.accessToken}:`).toString("base64")
+      const pmRes = await fetch(
+        `https://api.pagar.me/core/v5/charges/${encodeURIComponent(chargeId)}`,
+        {
+          method: "DELETE",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Basic ${authHeader}`,
+          },
+          body: JSON.stringify({ amount: requestedCents }),
+          signal: AbortSignal.timeout(10_000),
+        }
+      )
+      const pmData = (await pmRes.json().catch(() => ({}))) as Record<string, unknown>
+      if (!pmRes.ok) {
+        throw new ValidationError(`Pagar.me recusou o estorno (HTTP ${pmRes.status}).`)
+      }
+      externalRefundId = pmData.id ? String(pmData.id) : null
+    }
+  }
 
+  // Row-level lock inside transaction prevents concurrent double-refund race condition
   const result = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM payments WHERE id = ${paymentId} AND tenant_id = ${actor.tenantId} FOR UPDATE`
+    const existing = await tx.payment.findFirst({
+      where: { id: paymentId, tenantId: actor.tenantId },
+    })
+    if (!existing) throw new NotFoundError("Pagamento não encontrado.")
+
+    const totalCents = decimalToCents(existing.amount)
+    const alreadyRefunded = decimalToCents(existing.refundedAmount)
+    const remainingCents = totalCents - alreadyRefunded
+    const refundCents = input.amountCents ?? remainingCents
+
+    if (refundCents <= 0 || refundCents > remainingCents) {
+      throw new ValidationError(
+        `Valor de estorno inválido. Máximo disponível: R$ ${(remainingCents / 100).toFixed(2)}.`
+      )
+    }
+
+    const nextRefunded = alreadyRefunded + refundCents
+    const fullyRefunded = nextRefunded >= totalCents
+
     const refund = await tx.refund.create({
       data: {
         tenantId: actor.tenantId,
         paymentId: existing.id,
         orderId: existing.orderId,
+        externalId: externalRefundId,
         amount: centsToDecimal(refundCents),
         reason: input.reason.trim().slice(0, 400),
         status: "PROCESSED",
@@ -735,12 +947,12 @@ export async function refundPayment(
       },
     })
 
-    return { payment, refund }
+    return { payment, refund, refundCents }
   })
 
   publishRealtimeEvent(actor.tenantId, "payment.updated", {
-    paymentId: existing.id,
-    orderId: existing.orderId,
+    paymentId: precheck.id,
+    orderId: precheck.orderId,
     status: result.payment.status,
   })
 
@@ -750,10 +962,10 @@ export async function refundPayment(
     actorEmail: actor.email,
     action: "PAYMENT_REFUNDED",
     entityType: "PAYMENT",
-    entityId: existing.id,
+    entityId: precheck.id,
     ipAddress: actor.ipAddress,
-    metadata: { refundCents, reason: input.reason },
+    metadata: { refundCents: result.refundCents, reason: input.reason, externalRefundId },
   })
 
-  return result
+  return { payment: result.payment, refund: result.refund }
 }

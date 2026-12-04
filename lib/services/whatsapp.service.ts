@@ -23,6 +23,9 @@ import { upsertCustomerByPhone } from "./customers.service"
 import { confirmCartToOrder, validateCartOnServer } from "./menu.service"
 import { recordAuditLog } from "./audit.service"
 import { publishRealtimeEvent } from "../realtime/event-bus"
+import { getAppUrl } from "../env"
+import { uploadTenantFile } from "../storage/storage.service"
+import { parseDataUri } from "../utils/media-validation"
 import { logger } from "../logger"
 
 interface WhatsAppCredentials {
@@ -238,6 +241,55 @@ export async function testWhatsAppConnection(actor: ActorContext) {
 // META CLOUD API DISPATCHER (Real API call when configured; honest status if not)
 // =============================================================================
 
+async function uploadDataUriToMetaMedia(
+  creds: WhatsAppCredentials,
+  dataUri: string,
+  filename?: string | null
+): Promise<string> {
+  const parsed = parseDataUri(dataUri)
+  if (!parsed) {
+    throw new Error("Mídia Base64 inválida para envio via Meta Cloud API.")
+  }
+  const form = new FormData()
+  form.append("messaging_product", "whatsapp")
+  form.append("type", parsed.mimeType)
+  const blob = new Blob([new Uint8Array(parsed.buffer)], { type: parsed.mimeType })
+  form.append("file", blob, filename || "media")
+
+  const res = await fetch(
+    `https://graph.facebook.com/${creds.apiVersion}/${creds.phoneNumberId}/media`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${creds.accessToken}` },
+      body: form,
+      signal: AbortSignal.timeout(15_000),
+    }
+  )
+  const json = (await res.json().catch(() => ({}))) as {
+    id?: string
+    error?: { message?: string }
+  }
+  if (!res.ok || !json.id) {
+    throw new Error(json.error?.message || `Meta media upload HTTP ${res.status}`)
+  }
+  return json.id
+}
+
+async function resolveMetaMediaRef(
+  creds: WhatsAppCredentials,
+  mediaUrl: string,
+  filename?: string | null
+): Promise<{ id: string } | { link: string }> {
+  if (mediaUrl.startsWith("data:")) {
+    const id = await uploadDataUriToMetaMedia(creds, mediaUrl, filename)
+    return { id }
+  }
+  const absUrl = mediaUrl.startsWith("http")
+    ? mediaUrl
+    : `${getAppUrl()}${mediaUrl}`
+  return { link: absUrl }
+}
+
 async function dispatchMetaMessage(
   tenantId: string,
   payload: {
@@ -266,53 +318,69 @@ async function dispatchMetaMessage(
   }
 
   const endpoint = `https://graph.facebook.com/${creds.apiVersion}/${creds.phoneNumberId}/messages`
-  let body: Record<string, unknown>
-
-  if (payload.messageType === MessageType.TEMPLATE && payload.templateName) {
-    body = {
-      messaging_product: "whatsapp",
-      to: normalizePhone(payload.toPhone),
-      type: "template",
-      template: {
-        name: payload.templateName,
-        language: { code: payload.templateLanguage || "pt_BR" },
-      },
-    }
-  } else if (payload.messageType === MessageType.IMAGE && payload.mediaUrl) {
-    body = {
-      messaging_product: "whatsapp",
-      to: normalizePhone(payload.toPhone),
-      type: "image",
-      image: { link: payload.mediaUrl, caption: payload.content || undefined },
-    }
-  } else if (payload.messageType === MessageType.DOCUMENT && payload.mediaUrl) {
-    body = {
-      messaging_product: "whatsapp",
-      to: normalizePhone(payload.toPhone),
-      type: "document",
-      document: {
-        link: payload.mediaUrl,
-        filename: payload.mediaFilename || "documento",
-        caption: payload.content || undefined,
-      },
-    }
-  } else if (payload.messageType === MessageType.AUDIO && payload.mediaUrl) {
-    body = {
-      messaging_product: "whatsapp",
-      to: normalizePhone(payload.toPhone),
-      type: "audio",
-      audio: { link: payload.mediaUrl },
-    }
-  } else {
-    body = {
-      messaging_product: "whatsapp",
-      to: normalizePhone(payload.toPhone),
-      type: "text",
-      text: { preview_url: true, body: payload.content },
-    }
-  }
 
   try {
+    let body: Record<string, unknown>
+
+    if (payload.messageType === MessageType.TEMPLATE && payload.templateName) {
+      body = {
+        messaging_product: "whatsapp",
+        to: normalizePhone(payload.toPhone),
+        type: "template",
+        template: {
+          name: payload.templateName,
+          language: { code: payload.templateLanguage || "pt_BR" },
+        },
+      }
+    } else if (payload.messageType === MessageType.IMAGE && payload.mediaUrl) {
+      const ref = await resolveMetaMediaRef(
+        creds,
+        payload.mediaUrl,
+        payload.mediaFilename
+      )
+      body = {
+        messaging_product: "whatsapp",
+        to: normalizePhone(payload.toPhone),
+        type: "image",
+        image: { ...ref, caption: payload.content || undefined },
+      }
+    } else if (payload.messageType === MessageType.DOCUMENT && payload.mediaUrl) {
+      const ref = await resolveMetaMediaRef(
+        creds,
+        payload.mediaUrl,
+        payload.mediaFilename
+      )
+      body = {
+        messaging_product: "whatsapp",
+        to: normalizePhone(payload.toPhone),
+        type: "document",
+        document: {
+          ...ref,
+          filename: payload.mediaFilename || "documento",
+          caption: payload.content || undefined,
+        },
+      }
+    } else if (payload.messageType === MessageType.AUDIO && payload.mediaUrl) {
+      const ref = await resolveMetaMediaRef(
+        creds,
+        payload.mediaUrl,
+        payload.mediaFilename
+      )
+      body = {
+        messaging_product: "whatsapp",
+        to: normalizePhone(payload.toPhone),
+        type: "audio",
+        audio: ref,
+      }
+    } else {
+      body = {
+        messaging_product: "whatsapp",
+        to: normalizePhone(payload.toPhone),
+        type: "text",
+        text: { preview_url: true, body: payload.content },
+      }
+    }
+
     const res = await fetch(endpoint, {
       method: "POST",
       headers: {
@@ -320,6 +388,7 @@ async function dispatchMetaMessage(
         Authorization: `Bearer ${creds.accessToken}`,
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
     })
     const data = (await res.json()) as Record<string, unknown>
     if (!res.ok) {
@@ -360,9 +429,9 @@ export async function listConversations(
   const search = params.search?.trim()
   const where: Prisma.WhatsAppConversationWhereInput = {
     tenantId,
-    ...(params.status && params.status !== "ALL"
-      ? { status: params.status }
-      : { status: ConversationStatus.OPEN }),
+    ...(params.status === "ALL"
+      ? {}
+      : { status: params.status ?? ConversationStatus.OPEN }),
     ...(search
       ? {
           OR: [
@@ -374,7 +443,7 @@ export async function listConversations(
       : {}),
   }
 
-  const [conversations, integration, templates] = await Promise.all([
+  const [conversations, integration, templates, menuSettings] = await Promise.all([
     prisma.whatsAppConversation.findMany({
       where,
       orderBy: { lastMessageAt: "desc" },
@@ -387,6 +456,11 @@ export async function listConversations(
       where: { tenantId, status: "APPROVED" },
       orderBy: { name: "asc" },
     }),
+    prisma.menuSettings.findFirst({
+      where: { tenantId },
+      select: { slug: true },
+      orderBy: { createdAt: "asc" },
+    }),
   ])
 
   const now = new Date()
@@ -394,6 +468,8 @@ export async function listConversations(
   return {
     integrationStatus: integration?.status ?? IntegrationStatus.NOT_CONFIGURED,
     integrationLastError: integration?.lastError ?? null,
+    integrationPublicConfig: (integration?.publicConfigJson as Record<string, unknown> | null) ?? {},
+    menuSlug: menuSettings?.slug ?? null,
     templates,
     items: conversations.map((c) => ({
       id: c.id,
@@ -418,7 +494,7 @@ export async function getConversationDetail(tenantId: string, conversationId: st
   const conv = await prisma.whatsAppConversation.findFirst({
     where: { id: conversationId, tenantId },
     include: {
-      messages: { orderBy: { createdAt: "asc" }, take: 200 },
+      messages: { orderBy: { createdAt: "desc" }, take: 200 },
       customer: {
         include: {
           orders: {
@@ -474,7 +550,7 @@ export async function getConversationDetail(tenantId: string, conversationId: st
           })),
         }
       : null,
-    messages: conv.messages.map((m) => ({
+    messages: [...conv.messages].reverse().map((m) => ({
       id: m.id,
       direction: m.direction,
       messageType: m.messageType,
@@ -752,7 +828,7 @@ export async function processInboundWhatsAppEvent(input: {
   })
 
   const botReplies: string[] = []
-  const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000").replace(/\/$/, "")
+  const appUrl = getAppUrl()
   const menuSlug = store?.menuSettings?.slug
   const menuLink = menuSlug
     ? `${appUrl}/menu/${menuSlug}?conv=${conversation.id}`
@@ -914,21 +990,31 @@ export async function processInboundWhatsAppEvent(input: {
       intent.includes("adicionar")
 
     if (isConfirm) {
-      const { order } = await confirmCartToOrder(conversation.activeCartId, {
-        senderPhone: normalizedPhone,
-        conversationId: conversation.id,
-        customerName: customer.name,
-      })
+      try {
+        const { order } = await confirmCartToOrder(conversation.activeCartId, {
+          expectedTenantId: input.tenantId,
+          senderPhone: normalizedPhone,
+          conversationId: conversation.id,
+          customerName: customer.name,
+        })
 
-      await prisma.whatsAppConversation.update({
-        where: { id: conversation.id },
-        data: { botState: "IDLE", activeCartId: null },
-      })
+        await prisma.whatsAppConversation.update({
+          where: { id: conversation.id },
+          data: { botState: "IDLE", activeCartId: null },
+        })
 
-      const reply = `Pedido confirmado com sucesso! 🎉\nSeu pedido é o ${order.code} (Total: ${formatBRL(order.totalCents)}).\nJá enviamos para nossa cozinha e vamos atualizar você por aqui.`
-      await sendAutomatedBotReply(input.tenantId, conversation, reply)
-      botReplies.push(reply)
-      return { deduplicated: false, messageId: inboundMessage.id, botReplies, confirmedOrder: order }
+        const reply = `Pedido confirmado com sucesso! 🎉\nSeu pedido é o ${order.code} (Total: ${formatBRL(order.totalCents)}).\nJá enviamos para nossa cozinha e vamos atualizar você por aqui.`
+        await sendAutomatedBotReply(input.tenantId, conversation, reply)
+        botReplies.push(reply)
+        return { deduplicated: false, messageId: inboundMessage.id, botReplies, confirmedOrder: order }
+      } catch (err) {
+        const reason =
+          err instanceof Error ? err.message : "Não foi possível confirmar sua sacola."
+        const reply = `Não foi possível confirmar o pedido: ${reason} Você pode ajustar sua sacola pelo cardápio digital.`
+        await sendAutomatedBotReply(input.tenantId, conversation, reply)
+        botReplies.push(reply)
+        return { deduplicated: false, messageId: inboundMessage.id, botReplies }
+      }
     }
 
     if (isCancel) {
@@ -995,6 +1081,56 @@ export async function processInboundWhatsAppEvent(input: {
 /**
  * Parses and validates official Meta WhatsApp Cloud API Webhook POST payload.
  */
+async function downloadMetaMediaToStorage(params: {
+  tenantId: string
+  mediaId: string
+  mimeType: string
+  apiVersion: string
+  accessToken: string
+}): Promise<string | null> {
+  try {
+    const metaRes = await fetch(
+      `https://graph.facebook.com/${params.apiVersion}/${encodeURIComponent(params.mediaId)}`,
+      {
+        headers: { Authorization: `Bearer ${params.accessToken}` },
+        signal: AbortSignal.timeout(10_000),
+      }
+    )
+    if (!metaRes.ok) return null
+    const metaInfo = (await metaRes.json()) as { url?: string; mime_type?: string }
+    if (!metaInfo.url) return null
+
+    const fileRes = await fetch(metaInfo.url, {
+      headers: { Authorization: `Bearer ${params.accessToken}` },
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!fileRes.ok) return null
+    const buf = Buffer.from(await fileRes.arrayBuffer())
+    if (buf.length === 0 || buf.length > 5 * 1024 * 1024) return null
+
+    const mime = metaInfo.mime_type || params.mimeType
+    const extMap: Record<string, string> = {
+      "image/jpeg": ".jpg",
+      "image/png": ".png",
+      "image/webp": ".webp",
+      "application/pdf": ".pdf",
+      "audio/ogg": ".ogg",
+      "audio/mpeg": ".mp3",
+      "audio/webm": ".webm",
+    }
+    const stored = await uploadTenantFile({
+      tenantId: params.tenantId,
+      buffer: buf,
+      mimeType: mime,
+      extension: extMap[mime] || ".bin",
+      visibility: "private",
+    })
+    return stored.url
+  } catch {
+    return null
+  }
+}
+
 export async function processMetaWebhookPayload(input: {
   rawBody: string
   signatureHeader: string | null
@@ -1004,6 +1140,11 @@ export async function processMetaWebhookPayload(input: {
   let processedMessages = 0
   let processedStatuses = 0
 
+  // Load WhatsApp integrations ONCE instead of inside every nested loop
+  const integrations = await prisma.integration.findMany({
+    where: { type: IntegrationType.WHATSAPP_CLOUD },
+  })
+
   for (const entry of entries) {
     const changes = (entry.changes as Array<Record<string, unknown>>) ?? []
     for (const change of changes) {
@@ -1011,10 +1152,6 @@ export async function processMetaWebhookPayload(input: {
       const metadata = (value.metadata as Record<string, string>) ?? {}
       const phoneNumberId = metadata.phone_number_id
 
-      // Identify tenant by configured phone_number_id
-      const integrations = await prisma.integration.findMany({
-        where: { type: IntegrationType.WHATSAPP_CLOUD },
-      })
       const matchedIntegration = integrations.find((i) => {
         const pub = i.publicConfigJson as Record<string, string>
         return pub?.phoneNumberId === phoneNumberId
@@ -1047,7 +1184,9 @@ export async function processMetaWebhookPayload(input: {
         throw new ValidationError("Assinatura X-Hub-Signature-256 inválida.")
       }
 
-      // Delivery/Read status updates
+      const { creds } = await loadWhatsAppCredentials(tenantId)
+
+      // Delivery/Read status updates (prevent downgrade e.g. READ -> SENT)
       const statuses = (value.statuses as Array<Record<string, string>>) ?? []
       for (const st of statuses) {
         const statusMap: Record<string, MessageDeliveryStatus> = {
@@ -1058,22 +1197,46 @@ export async function processMetaWebhookPayload(input: {
         }
         const mapped = statusMap[st.status]
         if (mapped && st.id) {
+          const allowedPrev: Record<MessageDeliveryStatus, MessageDeliveryStatus[]> = {
+            [MessageDeliveryStatus.PENDING]: [],
+            [MessageDeliveryStatus.SENT]: [MessageDeliveryStatus.PENDING],
+            [MessageDeliveryStatus.DELIVERED]: [
+              MessageDeliveryStatus.PENDING,
+              MessageDeliveryStatus.SENT,
+            ],
+            [MessageDeliveryStatus.READ]: [
+              MessageDeliveryStatus.PENDING,
+              MessageDeliveryStatus.SENT,
+              MessageDeliveryStatus.DELIVERED,
+            ],
+            [MessageDeliveryStatus.FAILED]: [
+              MessageDeliveryStatus.PENDING,
+              MessageDeliveryStatus.SENT,
+            ],
+          }
           await prisma.whatsAppMessage.updateMany({
-            where: { tenantId, providerMessageId: st.id },
+            where: {
+              tenantId,
+              providerMessageId: st.id,
+              deliveryStatus: { in: allowedPrev[mapped] },
+            },
             data: { deliveryStatus: mapped },
           })
           processedStatuses += 1
         }
       }
 
-      // Inbound messages
-      const contacts = (value.contacts as Array<Record<string, Record<string, string>>>) ?? []
-      const contactName = contacts[0]?.profile?.name
+      // Inbound messages (match contact by wa_id instead of always contacts[0])
+      const contacts = (value.contacts as Array<{ wa_id?: string; profile?: { name?: string } }>) ?? []
+      const contactByWaId = new Map(
+        contacts.map((c) => [c.wa_id || "", c.profile?.name])
+      )
       const messages = (value.messages as Array<Record<string, unknown>>) ?? []
 
       for (const msg of messages) {
         const msgId = String(msg.id || "")
         const from = String(msg.from || "")
+        const contactName = contactByWaId.get(from) || contacts[0]?.profile?.name
         const typeStr = String(msg.type || "text").toLowerCase()
         let text = ""
         let messageType: MessageType = MessageType.TEXT
@@ -1095,20 +1258,44 @@ export async function processMetaWebhookPayload(input: {
           const img = msg.image as Record<string, string>
           text = img?.caption || "[Imagem recebida]"
           mediaMimeType = img?.mime_type || "image/jpeg"
-          mediaUrl = img?.id ? `meta-media://${img.id}` : null
+          if (img?.id && creds?.accessToken) {
+            mediaUrl = await downloadMetaMediaToStorage({
+              tenantId,
+              mediaId: img.id,
+              mimeType: mediaMimeType,
+              apiVersion: creds.apiVersion,
+              accessToken: creds.accessToken,
+            })
+          }
         } else if (typeStr === "document") {
           messageType = MessageType.DOCUMENT
           const doc = msg.document as Record<string, string>
           text = doc?.caption || doc?.filename || "[Documento recebido]"
           mediaFilename = doc?.filename || "documento"
           mediaMimeType = doc?.mime_type || "application/pdf"
-          mediaUrl = doc?.id ? `meta-media://${doc.id}` : null
+          if (doc?.id && creds?.accessToken) {
+            mediaUrl = await downloadMetaMediaToStorage({
+              tenantId,
+              mediaId: doc.id,
+              mimeType: mediaMimeType,
+              apiVersion: creds.apiVersion,
+              accessToken: creds.accessToken,
+            })
+          }
         } else if (typeStr === "audio") {
           messageType = MessageType.AUDIO
           const audio = msg.audio as Record<string, string>
           text = "[Áudio recebido]"
           mediaMimeType = audio?.mime_type || "audio/ogg"
-          mediaUrl = audio?.id ? `meta-media://${audio.id}` : null
+          if (audio?.id && creds?.accessToken) {
+            mediaUrl = await downloadMetaMediaToStorage({
+              tenantId,
+              mediaId: audio.id,
+              mimeType: mediaMimeType,
+              apiVersion: creds.apiVersion,
+              accessToken: creds.accessToken,
+            })
+          }
         }
 
         if (msgId && from) {

@@ -11,6 +11,7 @@ import {
   Check,
   ChefHat,
   ChevronDown,
+  ChevronsUpDown,
   CreditCard,
   LayoutDashboard,
   LogOut,
@@ -19,6 +20,7 @@ import {
   Package,
   QrCode,
   Settings,
+  Shield,
   ShoppingBag,
   Store,
   Sun,
@@ -82,8 +84,16 @@ const ROLE_LABELS: Record<string, string> = {
 export function AppSidebar() {
   const pathname = usePathname()
   const { resolvedTheme, setTheme } = useTheme()
-  const { user, tenants, badges, hasPermission, switchTenant, logout, refresh } =
-    useAuth()
+  const {
+    user,
+    tenants,
+    badges,
+    hasPermission,
+    hasAnyPermission,
+    switchTenant,
+    logout,
+    refresh,
+  } = useAuth()
 
   const [notifications, setNotifications] = React.useState<NotificationItem[]>([])
   const [notifOpen, setNotifOpen] = React.useState(false)
@@ -177,16 +187,28 @@ export function AppSidebar() {
       title: "Administração",
       icon: Settings,
       href: "/admin",
-      permission: "admin:settings",
+      permissions: [
+        "admin:settings",
+        "admin:stores",
+        "admin:users",
+        "admin:roles",
+        "admin:integrations",
+        "admin:audit",
+        "superadmin:tenants",
+      ],
     },
   ]
 
   const visiblePrimary = user
     ? primaryNav.filter((i) => hasPermission(i.permission))
-    : primaryNav
+    : []
   const visibleOps = user
-    ? operationsNav.filter((i) => hasPermission(i.permission))
-    : operationsNav
+    ? operationsNav.filter((i) =>
+        "permissions" in i && i.permissions
+          ? hasAnyPermission(i.permissions)
+          : hasPermission(i.permission)
+      )
+    : []
 
   const isHydrated = React.useSyncExternalStore(
     emptySubscribe,
@@ -196,7 +218,7 @@ export function AppSidebar() {
   const isDark = isHydrated && resolvedTheme === "dark"
 
   return (
-    <Sidebar collapsible="icon" variant="inset">
+    <Sidebar collapsible="icon" variant="inset" className="print:hidden">
       <SidebarHeader className="border-b border-sidebar-border px-3 py-4">
         <DropdownMenu>
           <DropdownMenuTrigger
@@ -224,9 +246,17 @@ export function AppSidebar() {
                   key={t.id}
                   onClick={() => {
                     if (t.id !== user?.tenantId) {
-                      void switchTenant(t.id).then(() =>
-                        toast.success(`Ambiente alternado para ${t.name}`)
-                      )
+                      void switchTenant(t.id)
+                        .then(() =>
+                          toast.success(`Ambiente alternado para ${t.name}`)
+                        )
+                        .catch((err) =>
+                          toast.error(
+                            err instanceof Error
+                              ? err.message
+                              : "Não foi possível alternar o ambiente."
+                          )
+                        )
                     }
                   }}
                 >
@@ -391,7 +421,7 @@ export function AppSidebar() {
                     {user ? ROLE_LABELS[user.role] || user.role : "Não autenticado"}
                   </p>
                 </div>
-                <LogOut className="ml-auto size-4 text-muted-foreground group-data-[collapsible=icon]:hidden" />
+                <ChevronsUpDown className="ml-auto size-4 text-muted-foreground group-data-[collapsible=icon]:hidden" />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" side="top" className="w-56">
                 <DropdownMenuGroup>
@@ -403,10 +433,22 @@ export function AppSidebar() {
                   </DropdownMenuLabel>
                 </DropdownMenuGroup>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem render={<Link href="/admin" />}>
-                  <Settings className="size-4" />
-                  Configurações e sessões
+                <DropdownMenuItem render={<Link href="/account" />}>
+                  <Shield className="size-4" />
+                  Minha conta e sessões
                 </DropdownMenuItem>
+                {hasAnyPermission([
+                  "admin:settings",
+                  "admin:stores",
+                  "admin:users",
+                  "admin:integrations",
+                  "admin:audit",
+                ]) && (
+                  <DropdownMenuItem render={<Link href="/admin" />}>
+                    <Settings className="size-4" />
+                    Administração
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuItem
                   variant="destructive"
                   onClick={() => void logout()}

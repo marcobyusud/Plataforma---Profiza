@@ -3,6 +3,7 @@ import type { NextRequest } from "next/server"
 import { prisma } from "../prisma"
 import { sha256, generateToken } from "../security/crypto"
 import { AuthError, ForbiddenError } from "../errors"
+import { getAllowedOrigins, isProduction } from "../env"
 import {
   resolveEffectivePermissions,
   type Permission,
@@ -58,16 +59,38 @@ export function parseDeviceName(userAgent: string | null): string {
   return `${browser} · ${os}`
 }
 
+function extractClientIp(
+  forwardedFor: string | null,
+  realIp: string | null,
+  cfIp: string | null
+): string {
+  // Prefer single proxy headers when set by Cloudflare / Railway / Nginx
+  const candidate =
+    cfIp?.trim() ||
+    realIp?.trim() ||
+    (process.env.TRUST_PROXY === "false"
+      ? "127.0.0.1"
+      : forwardedFor?.split(",")[0]?.trim()) ||
+    "127.0.0.1"
+  return candidate.slice(0, 64)
+}
+
 export async function extractRequestMeta(req?: NextRequest) {
   if (req) {
-    const forwarded = req.headers.get("x-forwarded-for")
-    const ip = forwarded?.split(",")[0]?.trim() || req.headers.get("x-real-ip") || "127.0.0.1"
+    const ip = extractClientIp(
+      req.headers.get("x-forwarded-for"),
+      req.headers.get("x-real-ip"),
+      req.headers.get("cf-connecting-ip")
+    )
     const userAgent = req.headers.get("user-agent")
     return { ipAddress: ip, userAgent }
   }
   const h = await headers()
-  const forwarded = h.get("x-forwarded-for")
-  const ip = forwarded?.split(",")[0]?.trim() || h.get("x-real-ip") || "127.0.0.1"
+  const ip = extractClientIp(
+    h.get("x-forwarded-for"),
+    h.get("x-real-ip"),
+    h.get("cf-connecting-ip")
+  )
   const userAgent = h.get("user-agent")
   return { ipAddress: ip, userAgent }
 }
@@ -139,7 +162,11 @@ export async function resolveActorFromToken(
     return null
   }
 
-  if (session.user.status !== "ACTIVE" || session.tenant.status === "SUSPENDED") {
+  if (
+    session.user.status !== "ACTIVE" ||
+    session.tenant.status === "SUSPENDED" ||
+    session.tenant.status === "CANCELLED"
+  ) {
     return null
   }
 
@@ -240,18 +267,56 @@ export async function requireSuperAdmin(req?: NextRequest): Promise<ActorContext
   return actor
 }
 
+export function getDefaultHomeRoute(
+  permissions: Iterable<string>,
+  isSuperAdmin = false
+): string {
+  if (isSuperAdmin) return "/"
+  const set = new Set(permissions)
+  if (set.has("dashboard:read")) return "/"
+  if (set.has("kitchen:read")) return "/kitchen"
+  if (set.has("orders:read")) return "/orders"
+  if (set.has("whatsapp:read")) return "/whatsapp"
+  if (set.has("products:read")) return "/products"
+  if (set.has("customers:read")) return "/customers"
+  if (set.has("payments:read")) return "/payments"
+  if (set.has("reports:read")) return "/reports"
+  return "/account"
+}
+
 export function validateOriginForMutation(req: NextRequest): void {
+  const fetchSite = req.headers.get("sec-fetch-site")
+  if (fetchSite === "cross-site") {
+    throw new ForbiddenError("Requisição cross-site não autorizada.")
+  }
+
   const origin = req.headers.get("origin")
-  if (!origin) return
-  const host = req.headers.get("host")
-  const allowedEnv = (process.env.CORS_ALLOWED_ORIGINS || "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean)
+  const referer = req.headers.get("referer")
+  const host = req.headers.get("x-forwarded-host") || req.headers.get("host")
+  const forwardedProto = req.headers.get("x-forwarded-proto")
+  const expectedProto =
+    forwardedProto || (isProduction() ? "https" : "http")
+  const allowedEnv = getAllowedOrigins()
+
+  const candidate = origin || (referer ? new URL(referer).origin : null)
+  if (!candidate) {
+    // Allow non-browser / server-to-server requests that carry no Origin or Referer
+    // only when not marked as browser fetch navigation
+    if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+      throw new ForbiddenError("Origem da requisição ausente.")
+    }
+    return
+  }
+
   try {
-    const originUrl = new URL(origin)
-    if (host && originUrl.host === host) return
-    if (allowedEnv.includes(origin)) return
+    const originUrl = new URL(candidate)
+    const normalized = originUrl.origin.replace(/\/+$/, "")
+    if (allowedEnv.includes(normalized)) return
+    if (host && originUrl.host === host) {
+      if (!isProduction() || originUrl.protocol === `${expectedProto}:`) {
+        return
+      }
+    }
   } catch {
     throw new ForbiddenError("Origem da requisição inválida.")
   }

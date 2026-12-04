@@ -6,9 +6,17 @@ import {
   OrderStatus,
   PaymentMethod,
 } from "@prisma/client"
-import { requirePermission, validateOriginForMutation } from "@/lib/auth/session"
+import {
+  assertPermission,
+  requirePermission,
+  validateOriginForMutation,
+} from "@/lib/auth/session"
 import { createOrder, listOrders } from "@/lib/services/orders.service"
-import { handleApiError } from "@/lib/errors"
+import { buildCsv, formatBRL } from "@/lib/utils/format"
+import { handleApiError, ValidationError } from "@/lib/errors"
+
+const VALID_ORDER_STATUS = new Set<string>(Object.values(OrderStatus))
+const VALID_ORDER_ORIGIN = new Set<string>(Object.values(OrderOrigin))
 
 export async function GET(req: NextRequest) {
   try {
@@ -16,6 +24,22 @@ export async function GET(req: NextRequest) {
     const sp = req.nextUrl.searchParams
     const statusParam = sp.get("status")
     const originParam = sp.get("origin")
+    const format = sp.get("format")
+
+    if (statusParam && statusParam !== "ALL" && !VALID_ORDER_STATUS.has(statusParam)) {
+      throw new ValidationError("Filtro de status de pedido inválido.")
+    }
+    if (originParam && originParam !== "ALL" && !VALID_ORDER_ORIGIN.has(originParam)) {
+      throw new ValidationError("Filtro de canal de pedido inválido.")
+    }
+
+    const rawPage = Number.parseInt(sp.get("page") || "1", 10)
+    const rawPageSize = Number.parseInt(sp.get("pageSize") || "25", 10)
+    const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1
+    const pageSize =
+      Number.isFinite(rawPageSize) && rawPageSize > 0
+        ? Math.min(format === "csv" ? 500 : 100, rawPageSize)
+        : 25
 
     const data = await listOrders(actor.tenantId, {
       search: sp.get("search") || undefined,
@@ -27,9 +51,46 @@ export async function GET(req: NextRequest) {
         originParam && originParam !== "ALL"
           ? (originParam as OrderOrigin)
           : "ALL",
-      page: Number(sp.get("page") || 1),
-      pageSize: Number(sp.get("pageSize") || 25),
+      page: format === "csv" ? 1 : page,
+      pageSize: format === "csv" ? 500 : pageSize,
     })
+
+    if (format === "csv") {
+      assertPermission(actor, "reports:export")
+      const csv = buildCsv(
+        [
+          "Pedido",
+          "Cliente",
+          "Telefone",
+          "Canal",
+          "Status",
+          "Pagamento",
+          "Status Pagamento",
+          "Itens",
+          "Total",
+          "Criado em",
+        ],
+        data.items.map((o) => [
+          o.code,
+          o.customerName,
+          o.customerPhone || "",
+          o.origin,
+          o.status,
+          o.paymentMethod,
+          o.paymentStatus,
+          o.items.reduce((s, i) => s + i.quantity, 0),
+          formatBRL(o.totalCents),
+          new Date(o.createdAt).toLocaleString("pt-BR"),
+        ])
+      )
+      return new NextResponse(csv, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="profiza-pedidos.csv"',
+        },
+      })
+    }
 
     return NextResponse.json(data)
   } catch (error) {

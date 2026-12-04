@@ -1,7 +1,8 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { z } from "zod"
-import { extractRequestMeta } from "@/lib/auth/session"
+import { extractRequestMeta, validateOriginForMutation } from "@/lib/auth/session"
 import { resetPassword } from "@/lib/services/auth.service"
+import { checkRateLimit } from "@/lib/security/rate-limit"
 import { handleApiError } from "@/lib/errors"
 
 const schema = z.object({
@@ -11,8 +12,10 @@ const schema = z.object({
 
 export async function POST(req: NextRequest) {
   try {
-    const body = schema.parse(await req.json())
+    validateOriginForMutation(req)
     const meta = await extractRequestMeta(req)
+    checkRateLimit(`reset-password:${meta.ipAddress}`, 10, 15 * 60 * 1000)
+    const body = schema.parse(await req.json())
     await resetPassword({
       token: body.token,
       newPassword: body.newPassword,

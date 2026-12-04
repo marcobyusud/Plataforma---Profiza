@@ -17,7 +17,10 @@ import {
 } from "@/components/profiza/dashboard-chart"
 import { ProfizaMetricCard } from "@/components/profiza/metric-card"
 import { ProfizaErrorState } from "@/components/profiza/error-state"
+import { RequirePermission } from "@/components/profiza/require-permission"
 import { ORIGIN_LABELS, PAYMENT_METHOD_LABELS } from "@/components/profiza/order-card"
+import { useAuth } from "@/hooks/use-auth"
+import { downloadAuthenticatedCsv } from "@/lib/utils/download"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -88,6 +91,7 @@ const BAR_COLORS = [
 ]
 
 export default function ReportsPage() {
+  const { hasPermission } = useAuth()
   const [preset, setPreset] = React.useState("30d")
   const [customFrom, setCustomFrom] = React.useState("")
   const [customTo, setCustomTo] = React.useState("")
@@ -127,11 +131,21 @@ export default function ReportsPage() {
   const exportCsv = () => {
     const sp = new URLSearchParams({ preset, format: "csv" })
     if (preset === "custom") {
-      if (customFrom) sp.set("from", customFrom)
-      if (customTo) sp.set("to", customTo)
+      if (!customFrom || !customTo) {
+        toast.error("Informe a data inicial e a data final para exportar.")
+        return
+      }
+      if (customFrom > customTo) {
+        toast.error("A data inicial deve ser anterior ou igual à data final.")
+        return
+      }
+      sp.set("from", customFrom)
+      sp.set("to", customTo)
     }
-    window.open(`/api/reports?${sp.toString()}`, "_blank")
-    toast.success("Download do CSV iniciado!")
+    void downloadAuthenticatedCsv(
+      `/api/reports?${sp.toString()}`,
+      `profiza-relatorio-${preset}.csv`
+    )
   }
 
   const maxPeakOrders = Math.max(
@@ -149,7 +163,7 @@ export default function ReportsPage() {
             <div>
               <p className="text-sm font-semibold">Relatórios & Analytics</p>
               <p className="hidden text-xs text-muted-foreground sm:block">
-                Indicadores reais do PostgreSQL com comparação entre períodos
+                Indicadores gerenciais com comparação entre períodos
               </p>
             </div>
           </div>
@@ -197,13 +211,16 @@ export default function ReportsPage() {
               <Printer className="size-3.5" />
               <span className="hidden sm:inline">PDF / Imprimir</span>
             </Button>
-            <Button size="sm" className="h-8 gap-1.5" onClick={exportCsv}>
-              <Download className="size-3.5" />
-              <span className="hidden sm:inline">Exportar CSV</span>
-            </Button>
+            {hasPermission("reports:export") && (
+              <Button size="sm" className="h-8 gap-1.5" onClick={exportCsv}>
+                <Download className="size-3.5" />
+                <span className="hidden sm:inline">Exportar CSV</span>
+              </Button>
+            )}
           </div>
         </header>
 
+        <RequirePermission permission="reports:read">
         <main className="mx-auto w-full max-w-[1440px] space-y-4 p-4 sm:p-6">
           {error ? (
             <ProfizaErrorState description={error} onRetry={() => void loadReport()} />
@@ -393,6 +410,7 @@ export default function ReportsPage() {
             </>
           )}
         </main>
+        </RequirePermission>
       </SidebarInset>
     </SidebarProvider>
   )

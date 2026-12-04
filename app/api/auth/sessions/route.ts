@@ -1,7 +1,11 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { z } from "zod"
 import { requireAuth, validateOriginForMutation } from "@/lib/auth/session"
-import { listUserSessions, revokeUserSession } from "@/lib/services/auth.service"
+import {
+  listUserSessions,
+  revokeOtherSessions,
+  revokeUserSession,
+} from "@/lib/services/auth.service"
 import { handleApiError } from "@/lib/errors"
 
 export async function GET(req: NextRequest) {
@@ -17,6 +21,17 @@ export async function GET(req: NextRequest) {
     })
   } catch (error) {
     return handleApiError(error, "GET /api/auth/sessions")
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    validateOriginForMutation(req)
+    const actor = await requireAuth(req)
+    const result = await revokeOtherSessions(actor.userId, actor.sessionId)
+    return NextResponse.json({ ok: true, ...result })
+  } catch (error) {
+    return handleApiError(error, "POST /api/auth/sessions")
   }
 }
 

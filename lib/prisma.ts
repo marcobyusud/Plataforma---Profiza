@@ -1,18 +1,68 @@
 import { Prisma, PrismaClient } from "@prisma/client"
 import { logger } from "./logger"
+import { isProduction } from "./env"
+import { disconnectRedis } from "./redis"
 
 const globalForPrisma = globalThis as unknown as {
   __profizaPrisma?: PrismaClient
   __profizaPrismaUrl?: string
+  __profizaShutdownRegistered?: boolean
 }
 
 export function createPrismaClient(url?: string): PrismaClient {
-  return new PrismaClient({
+  const client = new PrismaClient({
     ...(url ? { datasourceUrl: url } : {}),
     log:
       process.env.NODE_ENV === "development"
-        ? [{ emit: "event", level: "error" }, { emit: "event", level: "warn" }]
+        ? [
+            { emit: "event", level: "error" },
+            { emit: "event", level: "warn" },
+          ]
         : [{ emit: "event", level: "error" }],
+  })
+
+  // Attach Prisma log events so warnings and errors appear in structured logs
+  const eventClient = client as unknown as {
+    $on: (
+      event: "error" | "warn",
+      cb: (e: { message: string; target?: string }) => void
+    ) => void
+  }
+  eventClient.$on("error", (e) => {
+    logger.error("Prisma client error", { message: e.message, target: e.target })
+  })
+  if (process.env.NODE_ENV === "development") {
+    eventClient.$on("warn", (e) => {
+      logger.warn("Prisma client warning", { message: e.message, target: e.target })
+    })
+  }
+
+  return client
+}
+
+function registerGracefulShutdown() {
+  if (globalForPrisma.__profizaShutdownRegistered || typeof process === "undefined") {
+    return
+  }
+  globalForPrisma.__profizaShutdownRegistered = true
+
+  const shutdown = async (signal: string) => {
+    logger.info("Graceful shutdown signal received", { signal })
+    try {
+      await Promise.allSettled([
+        globalForPrisma.__profizaPrisma?.$disconnect(),
+        disconnectRedis(),
+      ])
+    } catch {
+      // ignore disconnect errors on exit
+    }
+  }
+
+  process.once("SIGTERM", () => {
+    void shutdown("SIGTERM")
+  })
+  process.once("SIGINT", () => {
+    void shutdown("SIGINT")
   })
 }
 
@@ -27,6 +77,7 @@ export function getPrisma(): PrismaClient {
     }
     globalForPrisma.__profizaPrisma = createPrismaClient(currentUrl || undefined)
     globalForPrisma.__profizaPrismaUrl = currentUrl
+    registerGracefulShutdown()
   }
   return globalForPrisma.__profizaPrisma
 }
@@ -40,6 +91,21 @@ export const prisma: PrismaClient = new Proxy({} as PrismaClient, {
 })
 
 export type PrismaTx = Prisma.TransactionClient
+
+/**
+ * Executes a Prisma transaction with the Supabase PostgreSQL RLS session variable
+ * `app.current_tenant_id` scoped via `SET LOCAL`, ensuring defense-in-depth tenant
+ * isolation even when connecting via PgBouncer / Supabase Transaction Pooler.
+ */
+export async function withTenantRls<T>(
+  tenantId: string,
+  fn: (tx: PrismaTx) => Promise<T>
+): Promise<T> {
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`
+    return fn(tx)
+  })
+}
 
 export interface DatabaseHealth {
   ok: boolean
@@ -56,7 +122,9 @@ export async function checkDatabaseConnection(): Promise<DatabaseHealth> {
       ok: false,
       configured: false,
       provider: "postgresql",
-      error: "Variável DATABASE_URL não configurada.",
+      error: isProduction()
+        ? "Banco de dados não configurado."
+        : "Variável DATABASE_URL não configurada.",
     }
   }
 
@@ -78,7 +146,8 @@ export async function checkDatabaseConnection(): Promise<DatabaseHealth> {
       configured: true,
       provider: "postgresql",
       latencyMs: Date.now() - start,
-      error: message,
+      // Never expose raw DB hostnames/credentials in production health responses
+      error: isProduction() ? "Banco de dados indisponível." : message,
     }
   }
 }

@@ -23,6 +23,8 @@ import { Bubble, BubbleContent } from "@/components/ui/bubble"
 import { ProfizaStatusBadge } from "@/components/profiza/status-badge"
 import { ProfizaErrorState } from "@/components/profiza/error-state"
 import { ProfizaEmptyState } from "@/components/profiza/empty-state"
+import { RequirePermission } from "@/components/profiza/require-permission"
+import { useDebounce } from "@/hooks/use-debounce"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -50,6 +52,11 @@ import {
 import { useAuth } from "@/hooks/use-auth"
 import { useRealtimeEvents } from "@/hooks/use-realtime"
 import { apiFetch } from "@/lib/api-client"
+import {
+  compressImageBeforeUpload,
+  openOrDownloadMediaUrl,
+} from "@/lib/utils/client-compress"
+import { formatFileBytes } from "@/lib/utils/media-validation"
 import {
   formatBRL,
   formatPhoneDisplay,
@@ -108,15 +115,31 @@ interface TemplateItem {
   bodyText: string
 }
 
+const SEGMENT_LABELS: Record<string, string> = {
+  NEW: "Novo",
+  ACTIVE: "Ativo",
+  RECURRING: "Recorrente",
+  VIP: "VIP",
+  INACTIVE: "Inativo",
+}
+
+const SHOW_SANDBOX = process.env.NODE_ENV !== "production"
+
 export default function WhatsAppPage() {
   const { user, hasPermission } = useAuth()
+  const canSend = hasPermission("whatsapp:send")
   const [conversations, setConversations] = React.useState<ConversationSummary[]>([])
   const [templates, setTemplates] = React.useState<TemplateItem[]>([])
   const [integrationStatus, setIntegrationStatus] = React.useState("NOT_CONFIGURED")
+  const [menuSlug, setMenuSlug] = React.useState<string | null>(null)
   const [selectedId, setSelectedId] = React.useState<string | null>(null)
   const [detail, setDetail] = React.useState<ConversationDetail | null>(null)
   const [statusFilter, setStatusFilter] = React.useState("OPEN")
-  const [search, setSearch] = React.useState("")
+  const [search, setSearch] = React.useState(() => {
+    if (typeof window === "undefined") return ""
+    return new URLSearchParams(window.location.search).get("phone") || ""
+  })
+  const debouncedSearch = useDebounce(search, 300)
   const [messageText, setMessageText] = React.useState("")
   const [sending, setSending] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
@@ -140,19 +163,31 @@ export default function WhatsAppPage() {
   const [simText, setSimText] = React.useState("Olá! Pode me mandar o cardápio?")
 
   const messagesEndRef = React.useRef<HTMLDivElement | null>(null)
+  const fileInputRef = React.useRef<HTMLInputElement | null>(null)
 
   const loadConversations = React.useCallback(async () => {
     try {
       const sp = new URLSearchParams({ status: statusFilter })
-      if (search.trim()) sp.set("search", search.trim())
+      if (debouncedSearch.trim()) sp.set("search", debouncedSearch.trim())
       const data = await apiFetch<{
         integrationStatus: string
+        integrationPublicConfig?: { phoneNumberId?: string; businessAccountId?: string }
+        menuSlug?: string | null
         templates: TemplateItem[]
         items: ConversationSummary[]
       }>(`/api/whatsapp/conversations?${sp.toString()}`)
 
       setError(null)
       setIntegrationStatus(data.integrationStatus)
+      setMenuSlug(data.menuSlug ?? null)
+      if (data.integrationPublicConfig?.phoneNumberId) {
+        setPhoneNumberId((curr) => curr || data.integrationPublicConfig?.phoneNumberId || "")
+      }
+      if (data.integrationPublicConfig?.businessAccountId) {
+        setBusinessAccountId(
+          (curr) => curr || data.integrationPublicConfig?.businessAccountId || ""
+        )
+      }
       setTemplates(data.templates)
       setConversations(data.items)
       setSelectedId((curr) =>
@@ -163,7 +198,7 @@ export default function WhatsAppPage() {
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erro ao carregar conversas.")
     }
-  }, [search, statusFilter])
+  }, [debouncedSearch, statusFilter])
 
   const loadDetail = React.useCallback(async (id: string | null) => {
     await Promise.resolve()
@@ -253,12 +288,20 @@ export default function WhatsAppPage() {
   const handleFileAttachment = async (file: File | undefined) => {
     if (!file || !selectedId) return
     try {
+      const originalBytes = file.size
+      const prepared = await compressImageBeforeUpload(file, {
+        maxWidth: 1280,
+        maxHeight: 1280,
+        quality: 0.78,
+      })
       const form = new FormData()
-      form.append("file", file)
+      form.append("file", prepared)
+      form.append("purpose", "chat")
       const uploaded = await apiFetch<{
         url: string
         filename: string
         mimeType: string
+        compressedSize?: number
       }>("/api/uploads", { method: "POST", body: form })
 
       const msgType = uploaded.mimeType.startsWith("image/")
@@ -274,17 +317,28 @@ export default function WhatsAppPage() {
         mediaMimeType: uploaded.mimeType,
         mediaFilename: uploaded.filename,
       })
-      toast.success("Anexo enviado!")
+      const finalBytes = uploaded.compressedSize ?? prepared.size
+      toast.success(
+        finalBytes < originalBytes
+          ? `Anexo enviado em Base64 (${formatFileBytes(originalBytes)} → ${formatFileBytes(finalBytes)})`
+          : `Anexo enviado em Base64 (${formatFileBytes(finalBytes)})`
+      )
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Erro ao enviar anexo.")
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = ""
     }
   }
 
   const handleSendMenuLink = async () => {
     if (!detail) return
     const origin =
-      typeof window !== "undefined" ? window.location.origin : "http://localhost:3000"
-    const slug = user?.tenantSlug || "urban-table"
+      typeof window !== "undefined" ? window.location.origin : ""
+    const slug = menuSlug || user?.tenantSlug || ""
+    if (!slug) {
+      toast.error("Configure o slug do E-Cardápio antes de enviar o link.")
+      return
+    }
     const link = `${origin}/menu/${slug}?conv=${detail.id}`
     await handleSendMessage({
       content: `Olá ${detail.customerName}! Confira nosso E-Cardápio digital e monte seu pedido por aqui:\n${link}`,
@@ -405,15 +459,17 @@ export default function WhatsAppPage() {
                 <SelectItem value="ARCHIVED">Arquivadas</SelectItem>
               </SelectContent>
             </Select>
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-8 gap-1.5 text-xs"
-              onClick={() => setSandboxOpen(true)}
-            >
-              <FlaskConical className="size-3.5" />
-              <span className="hidden sm:inline">Testar fluxo</span>
-            </Button>
+            {SHOW_SANDBOX && hasPermission("whatsapp:manage") && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 gap-1.5 text-xs"
+                onClick={() => setSandboxOpen(true)}
+              >
+                <FlaskConical className="size-3.5" />
+                <span className="hidden sm:inline">Testar fluxo</span>
+              </Button>
+            )}
             {hasPermission("whatsapp:manage") && (
               <Button
                 variant="outline"
@@ -428,6 +484,7 @@ export default function WhatsAppPage() {
           </div>
         </header>
 
+        <RequirePermission permission="whatsapp:read">
         {error ? (
           <div className="p-6">
             <ProfizaErrorState
@@ -557,26 +614,29 @@ export default function WhatsAppPage() {
                         </p>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-8 gap-1.5 text-xs"
-                        onClick={() => void handleSendMenuLink()}
-                      >
-                        <QrCode className="size-3.5" />
-                        <span className="hidden sm:inline">Enviar E-Cardápio</span>
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-8 gap-1 text-xs"
-                        onClick={() => setTemplateOpen(true)}
-                      >
-                        <FileText className="size-3.5" />
-                        <span className="hidden sm:inline">Templates</span>
-                      </Button>
-                    </div>
+                    {canSend && (
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-8 gap-1.5 text-xs"
+                          disabled={!detail.serviceWindowOpen || sending}
+                          onClick={() => void handleSendMenuLink()}
+                        >
+                          <QrCode className="size-3.5" />
+                          <span className="hidden sm:inline">Enviar E-Cardápio</span>
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-8 gap-1 text-xs"
+                          onClick={() => setTemplateOpen(true)}
+                        >
+                          <FileText className="size-3.5" />
+                          <span className="hidden sm:inline">Templates</span>
+                        </Button>
+                      </div>
+                    )}
                   </div>
 
                   <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
@@ -598,16 +658,29 @@ export default function WhatsAppPage() {
                                   className="mb-2 max-h-56 rounded-md object-cover"
                                 />
                               )}
-                              {msg.mediaUrl && msg.messageType !== "IMAGE" && (
-                                <a
-                                  href={msg.mediaUrl}
-                                  target="_blank"
-                                  rel="noreferrer"
+                              {msg.mediaUrl && msg.messageType === "AUDIO" && (
+                                <audio
+                                  controls
+                                  src={msg.mediaUrl}
+                                  className="mb-1.5 h-9 max-w-full"
+                                />
+                              )}
+                              {msg.mediaUrl &&
+                                msg.messageType !== "IMAGE" &&
+                                msg.messageType !== "AUDIO" && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openOrDownloadMediaUrl(
+                                      msg.mediaUrl!,
+                                      msg.mediaFilename
+                                    )
+                                  }
                                   className="mb-1 inline-flex items-center gap-1 underline"
                                 >
                                   <FileText className="size-3.5" />
-                                  {msg.mediaFilename || "Abrir anexo"}
-                                </a>
+                                  {msg.mediaFilename || "Baixar anexo"}
+                                </button>
                               )}
                               <div>{msg.content}</div>
                             </BubbleContent>
@@ -639,11 +712,19 @@ export default function WhatsAppPage() {
 
                   <div className="shrink-0 border-t bg-card p-3 sm:px-4">
                     <div className="mx-auto flex max-w-3xl items-end gap-2">
-                      <label className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-muted">
+                      <label
+                        className={`inline-flex size-9 shrink-0 items-center justify-center rounded-md ${
+                          canSend && detail.serviceWindowOpen && !sending
+                            ? "cursor-pointer hover:bg-muted"
+                            : "cursor-not-allowed opacity-50"
+                        }`}
+                      >
                         <Paperclip className="size-4 text-muted-foreground" />
                         <input
+                          ref={fileInputRef}
                           type="file"
                           className="hidden"
+                          disabled={!canSend || !detail.serviceWindowOpen || sending}
                           accept="image/*,application/pdf,audio/*"
                           onChange={(e) => void handleFileAttachment(e.target.files?.[0])}
                         />
@@ -652,23 +733,25 @@ export default function WhatsAppPage() {
                         value={messageText}
                         onChange={(e) => setMessageText(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter" && !e.shiftKey) {
+                          if (e.key === "Enter" && !e.shiftKey && canSend) {
                             e.preventDefault()
                             void handleSendMessage()
                           }
                         }}
-                        disabled={!detail.serviceWindowOpen || sending}
+                        disabled={!canSend || !detail.serviceWindowOpen || sending}
                         className="h-10 flex-1"
                         placeholder={
-                          detail.serviceWindowOpen
-                            ? "Escreva uma mensagem..."
-                            : "Janela 24h encerrada — clique em Templates para enviar"
+                          !canSend
+                            ? "Seu perfil tem acesso somente leitura ao WhatsApp"
+                            : detail.serviceWindowOpen
+                              ? "Escreva uma mensagem..."
+                              : "Janela 24h encerrada — clique em Templates para enviar"
                         }
                       />
                       <Button
                         size="icon"
                         className="size-9 shrink-0"
-                        disabled={sending || !detail.serviceWindowOpen}
+                        disabled={!canSend || sending || !detail.serviceWindowOpen}
                         onClick={() => void handleSendMessage()}
                         aria-label="Enviar mensagem"
                       >
@@ -708,7 +791,9 @@ export default function WhatsAppPage() {
                     <div className="flex justify-between">
                       <span className="text-muted-foreground">Segmento</span>
                       <span className="font-medium">
-                        {detail.customer?.segment || "NEW"}
+                        {SEGMENT_LABELS[detail.customer?.segment || "NEW"] ||
+                          detail.customer?.segment ||
+                          "Novo"}
                       </span>
                     </div>
                     <div className="flex justify-between">
@@ -783,8 +868,8 @@ export default function WhatsAppPage() {
           <DialogContent className="sm:max-w-lg">
             <DialogHeader>
               <DialogTitle>Configurar WhatsApp Business (Meta Cloud API)</DialogTitle>
-              <DialogDescription>
-                As credenciais são armazenadas com criptografia AES-256-GCM no PostgreSQL.
+                <DialogDescription>
+                As credenciais são armazenadas com criptografia AES-256-GCM.
                 Webhook URL: <code>/api/webhooks/whatsapp/meta</code>
               </DialogDescription>
             </DialogHeader>
@@ -874,6 +959,7 @@ export default function WhatsAppPage() {
             </form>
           </DialogContent>
         </Dialog>
+        </RequirePermission>
       </SidebarInset>
     </SidebarProvider>
   )

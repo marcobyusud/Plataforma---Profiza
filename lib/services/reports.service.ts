@@ -1,6 +1,32 @@
 import { OrderStatus, PaymentStatus } from "@prisma/client"
 import { prisma, decimalToCents } from "../prisma"
 import { buildCsv, formatBRL } from "../utils/format"
+import { ValidationError } from "../errors"
+
+const REPORT_TZ = process.env.APP_TIMEZONE || "America/Sao_Paulo"
+
+function formatDateKeyInTz(date: Date): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: REPORT_TZ,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date)
+  const y = parts.find((p) => p.type === "year")?.value ?? "1970"
+  const m = parts.find((p) => p.type === "month")?.value ?? "01"
+  const d = parts.find((p) => p.type === "day")?.value ?? "01"
+  return `${y}-${m}-${d}`
+}
+
+function getHourInTz(date: Date): number {
+  const str = new Intl.DateTimeFormat("en-US", {
+    timeZone: REPORT_TZ,
+    hour: "2-digit",
+    hour12: false,
+  }).format(date)
+  const n = Number.parseInt(str, 10)
+  return Number.isFinite(n) ? n % 24 : 0
+}
 
 export type ReportPreset =
   | "today"
@@ -55,11 +81,23 @@ export function resolveDateRange(
       to = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999)
       label = "Mês anterior"
       break
-    case "custom":
-      from = customFrom ? startOfDay(new Date(customFrom)) : startOfDay(new Date(now.getTime() - 29 * 86400 * 1000))
-      to = customTo ? endOfDay(new Date(customTo)) : endOfDay(now)
+    case "custom": {
+      const parsedFrom = customFrom ? new Date(customFrom) : new Date(now.getTime() - 29 * 86400 * 1000)
+      const parsedTo = customTo ? new Date(customTo) : now
+      if (Number.isNaN(parsedFrom.getTime()) || Number.isNaN(parsedTo.getTime())) {
+        throw new ValidationError("Datas do período personalizado são inválidas.")
+      }
+      from = startOfDay(parsedFrom)
+      to = endOfDay(parsedTo)
+      if (from > to) {
+        throw new ValidationError("A data inicial deve ser anterior ou igual à data final.")
+      }
+      if (to.getTime() - from.getTime() > 366 * 86400 * 1000) {
+        throw new ValidationError("O intervalo máximo para relatórios personalizados é de 366 dias.")
+      }
       label = `${from.toLocaleDateString("pt-BR")} — ${to.toLocaleDateString("pt-BR")}`
       break
+    }
     case "30d":
     default: {
       const d = new Date(now)
@@ -97,9 +135,11 @@ export async function getAnalyticsReport(
     preset?: ReportPreset
     from?: string | null
     to?: string | null
+    storeId?: string
   } = {}
 ) {
   const range = resolveDateRange(params.preset ?? "30d", params.from, params.to)
+  const storeFilter = params.storeId ? { storeId: params.storeId } : {}
 
   const [currentOrders, prevOrders, currentPayments, currentRefunds, activeCustomersCount] =
     await Promise.all([
@@ -107,6 +147,7 @@ export async function getAnalyticsReport(
         where: {
           tenantId,
           deletedAt: null,
+          ...storeFilter,
           createdAt: { gte: range.from, lte: range.to },
         },
         include: {
@@ -127,6 +168,7 @@ export async function getAnalyticsReport(
         where: {
           tenantId,
           deletedAt: null,
+          ...storeFilter,
           createdAt: { gte: range.prevFrom, lte: range.prevTo },
         },
         select: { id: true, status: true, total: true },
@@ -143,7 +185,7 @@ export async function getAnalyticsReport(
           tenantId,
           createdAt: { gte: range.from, lte: range.to },
         },
-        select: { amount: true },
+        select: { amount: true, orderId: true },
       }),
       prisma.customer.count({ where: { tenantId, deletedAt: null } }),
     ])
@@ -151,16 +193,21 @@ export async function getAnalyticsReport(
   // Valid vs cancelled orders
   const validOrders = currentOrders.filter((o) => o.status !== OrderStatus.CANCELLED)
   const cancelledOrders = currentOrders.filter((o) => o.status === OrderStatus.CANCELLED)
+  const validOrderIds = new Set(validOrders.map((o) => o.id))
   const prevValidOrders = prevOrders.filter((o) => o.status !== OrderStatus.CANCELLED)
 
   const grossRevenueCents = validOrders.reduce((s, o) => s + decimalToCents(o.total), 0)
   const prevRevenueCents = prevValidOrders.reduce((s, o) => s + decimalToCents(o.total), 0)
 
   const refundsCents = currentRefunds.reduce((s, r) => s + decimalToCents(r.amount), 0)
+  // Avoid double-subtracting refunds belonging to already-excluded CANCELLED orders
+  const refundsOnValidOrdersCents = currentRefunds
+    .filter((r) => validOrderIds.has(r.orderId))
+    .reduce((s, r) => s + decimalToCents(r.amount), 0)
   const feesCents = currentPayments
     .filter((p) => p.status === PaymentStatus.APPROVED || p.status === PaymentStatus.PARTIALLY_REFUNDED)
     .reduce((s, p) => s + decimalToCents(p.feeAmount), 0)
-  const netRevenueCents = Math.max(0, grossRevenueCents - refundsCents - feesCents)
+  const netRevenueCents = Math.max(0, grossRevenueCents - refundsOnValidOrdersCents - feesCents)
 
   const avgTicketCents =
     validOrders.length > 0 ? Math.round(grossRevenueCents / validOrders.length) : 0
@@ -192,20 +239,26 @@ export async function getAnalyticsReport(
       ? Math.round(prepSamples.reduce((a, b) => a + b, 0) / prepSamples.length)
       : 0
 
-  // Daily revenue chart series
+  // Daily revenue chart series (using consistent APP_TIMEZONE)
   const dailyMap = new Map<string, { label: string; revenue: number; orders: number }>()
   const cursor = new Date(range.from)
   let guard = 0
   while (cursor <= range.to && guard < 90) {
-    const key = cursor.toISOString().slice(0, 10)
-    const label = cursor.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" })
-    dailyMap.set(key, { label, revenue: 0, orders: 0 })
+    const key = formatDateKeyInTz(cursor)
+    const label = cursor.toLocaleDateString("pt-BR", {
+      timeZone: REPORT_TZ,
+      day: "2-digit",
+      month: "2-digit",
+    })
+    if (!dailyMap.has(key)) {
+      dailyMap.set(key, { label, revenue: 0, orders: 0 })
+    }
     cursor.setDate(cursor.getDate() + 1)
     guard += 1
   }
 
   for (const o of validOrders) {
-    const key = o.createdAt.toISOString().slice(0, 10)
+    const key = formatDateKeyInTz(o.createdAt)
     const entry = dailyMap.get(key)
     if (entry) {
       entry.revenue += decimalToCents(o.total) / 100
@@ -281,7 +334,7 @@ export async function getAnalyticsReport(
     revenueCents: 0,
   }))
   for (const o of validOrders) {
-    const h = o.createdAt.getHours()
+    const h = getHourInTz(o.createdAt)
     hours[h].orders += 1
     hours[h].revenueCents += decimalToCents(o.total)
   }
@@ -333,13 +386,19 @@ export async function getAnalyticsReport(
 
 export async function exportReportCsv(
   tenantId: string,
-  params: { preset?: ReportPreset; from?: string | null; to?: string | null }
+  params: {
+    preset?: ReportPreset
+    from?: string | null
+    to?: string | null
+    storeId?: string
+  }
 ): Promise<string> {
   const range = resolveDateRange(params.preset ?? "30d", params.from, params.to)
   const orders = await prisma.order.findMany({
     where: {
       tenantId,
       deletedAt: null,
+      ...(params.storeId ? { storeId: params.storeId } : {}),
       createdAt: { gte: range.from, lte: range.to },
     },
     orderBy: { createdAt: "desc" },

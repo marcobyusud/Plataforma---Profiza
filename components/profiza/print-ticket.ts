@@ -1,4 +1,5 @@
-import { formatBRL, formatDateTimeBR } from "@/lib/utils/format"
+import { toast } from "sonner"
+import { escapeHtml, formatBRL, formatDateTimeBR } from "@/lib/utils/format"
 import {
   ORIGIN_LABELS,
   PAYMENT_METHOD_LABELS,
@@ -12,29 +13,37 @@ export function printOrderTicket(
 ) {
   if (typeof window === "undefined") return
 
-  const win = window.open("", "_blank", "width=380,height=640")
-  if (!win) return
+  const win = window.open("", "_blank", "width=380,height=640,noopener")
+  if (!win) {
+    toast.error(
+      "Pop-up bloqueado pelo navegador. Permita pop-ups para imprimir a comanda."
+    )
+    return
+  }
 
   const itemsHtml = order.items
     .map((item) => {
-      const variant = item.variantName ? ` (${item.variantName})` : ""
+      const variant = item.variantName ? ` (${escapeHtml(item.variantName)})` : ""
       const modsHtml =
         item.modifiers && item.modifiers.length > 0
           ? `<div class="mods">${item.modifiers
-              .map((m) => `+ ${m.name} (${formatBRL(m.priceCents)})`)
+              .map(
+                (m) =>
+                  `+ ${escapeHtml(m.name)} (${escapeHtml(formatBRL(m.priceCents))})`
+              )
               .join("<br/>")}</div>`
           : ""
       const obsHtml = item.observations
-        ? `<div class="obs">OBS: ${item.observations}</div>`
+        ? `<div class="obs">OBS: ${escapeHtml(item.observations)}</div>`
         : ""
       const priceCol =
         mode === "receipt"
-          ? `<span class="right">${formatBRL(item.totalCents)}</span>`
+          ? `<span class="right">${escapeHtml(formatBRL(item.totalCents))}</span>`
           : ""
       return `
         <div class="item">
           <div class="row">
-            <strong>${item.quantity}x ${item.productName}${variant}</strong>
+            <strong>${Number(item.quantity)}x ${escapeHtml(item.productName)}${variant}</strong>
             ${priceCol}
           </div>
           ${modsHtml}
@@ -45,27 +54,30 @@ export function printOrderTicket(
     .join("")
 
   const address = order.deliveryAddress
-    ? `${order.deliveryAddress.street || ""}, ${order.deliveryAddress.number || ""} ${order.deliveryAddress.complement || ""} - ${order.deliveryAddress.neighborhood || ""}`
+    ? escapeHtml(
+        `${order.deliveryAddress.street || ""}, ${order.deliveryAddress.number || ""} ${order.deliveryAddress.complement || ""} - ${order.deliveryAddress.neighborhood || ""}`.trim()
+      )
     : "Retirada / Não informado"
 
   const totalsHtml =
     mode === "receipt"
       ? `
         <div class="divider"></div>
-        <div class="row"><span>Subtotal</span><span>${formatBRL(order.subtotalCents)}</span></div>
-        <div class="row"><span>Taxa entrega</span><span>${formatBRL(order.deliveryFeeCents)}</span></div>
-        ${order.discountCents > 0 ? `<div class="row"><span>Desconto</span><span>-${formatBRL(order.discountCents)}</span></div>` : ""}
-        <div class="row total"><strong>TOTAL</strong><strong>${formatBRL(order.totalCents)}</strong></div>
-        <div class="row"><span>Pagamento</span><span>${PAYMENT_METHOD_LABELS[order.paymentMethod] || order.paymentMethod}</span></div>
+        <div class="row"><span>Subtotal</span><span>${escapeHtml(formatBRL(order.subtotalCents))}</span></div>
+        <div class="row"><span>Taxa entrega</span><span>${escapeHtml(formatBRL(order.deliveryFeeCents))}</span></div>
+        ${order.discountCents > 0 ? `<div class="row"><span>Desconto</span><span>-${escapeHtml(formatBRL(order.discountCents))}</span></div>` : ""}
+        <div class="row total"><strong>TOTAL</strong><strong>${escapeHtml(formatBRL(order.totalCents))}</strong></div>
+        <div class="row"><span>Pagamento</span><span>${escapeHtml(PAYMENT_METHOD_LABELS[order.paymentMethod] || order.paymentMethod)}</span></div>
       `
       : ""
 
-  win.document.write(`
-    <!doctype html>
+  const doc = win.document
+  doc.open()
+  doc.write(`<!doctype html>
     <html lang="pt-BR">
       <head>
         <meta charset="utf-8" />
-        <title>${mode === "kitchen" ? "Comanda Cozinha" : "Recibo"} ${order.code}</title>
+        <title>${mode === "kitchen" ? "Comanda Cozinha" : "Recibo"} ${escapeHtml(order.code)}</title>
         <style>
           body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; width: 76mm; margin: 0 auto; padding: 10px; color: #0f172a; font-size: 12px; }
           .center { text-align: center; }
@@ -82,24 +94,23 @@ export function printOrderTicket(
       </head>
       <body>
         <div class="center">
-          <p class="title">${storeName}</p>
+          <p class="title">${escapeHtml(storeName)}</p>
           <p>${mode === "kitchen" ? "*** COMANDA DE COZINHA ***" : "COMPROVANTE DE PEDIDO"}</p>
-          <div class="code">${order.code}</div>
-          <p>${formatDateTimeBR(order.createdAt)} · ${ORIGIN_LABELS[order.origin] || order.origin}</p>
+          <div class="code">${escapeHtml(order.code)}</div>
+          <p>${escapeHtml(formatDateTimeBR(order.createdAt))} · ${escapeHtml(ORIGIN_LABELS[order.origin] || order.origin)}</p>
         </div>
         <div class="divider"></div>
-        <div><strong>Cliente:</strong> ${order.customerName}</div>
-        ${order.customerPhone ? `<div><strong>Tel:</strong> ${order.customerPhone}</div>` : ""}
+        <div><strong>Cliente:</strong> ${escapeHtml(order.customerName)}</div>
+        ${order.customerPhone ? `<div><strong>Tel:</strong> ${escapeHtml(order.customerPhone)}</div>` : ""}
         <div><strong>Entrega:</strong> ${order.fulfillmentType === "PICKUP" ? "Retirada no local" : address}</div>
-        ${order.notes ? `<div><strong>Obs. geral:</strong> ${order.notes}</div>` : ""}
+        ${order.notes ? `<div><strong>Obs. geral:</strong> ${escapeHtml(order.notes)}</div>` : ""}
         <div class="divider"></div>
         ${itemsHtml}
         ${totalsHtml}
         <div class="divider"></div>
-        <div class="center">Profiza SaaS · Obrigado pela preferência!</div>
+        <div class="center">Profiza · Obrigado pela preferência!</div>
         <script>window.onload = function(){ window.print(); };</script>
       </body>
-    </html>
-  `)
-  win.document.close()
+    </html>`)
+  doc.close()
 }

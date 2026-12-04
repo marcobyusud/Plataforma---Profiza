@@ -1,0 +1,14 @@
+node_modules
+.next
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+public/uploads/*
+tests
+docs
+*.log
+.DS_Store
+README.md
+tsconfig.tsbuildinfo

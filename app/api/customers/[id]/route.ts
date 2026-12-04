@@ -7,7 +7,9 @@ import {
   getCustomerDetail,
   updateCustomer,
 } from "@/lib/services/customers.service"
-import { handleApiError } from "@/lib/errors"
+import { prisma } from "@/lib/prisma"
+import { recordAuditLog } from "@/lib/services/audit.service"
+import { handleApiError, NotFoundError } from "@/lib/errors"
 
 export async function GET(
   req: NextRequest,
@@ -79,5 +81,36 @@ export async function POST(
     return NextResponse.json({ address }, { status: 201 })
   } catch (error) {
     return handleApiError(error, "POST /api/customers/[id]")
+  }
+}
+
+export async function DELETE(
+  req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+) {
+  try {
+    validateOriginForMutation(req)
+    const actor = await requirePermission("customers:delete", req)
+    const { id } = await context.params
+    const existing = await prisma.customer.findFirst({
+      where: { id, tenantId: actor.tenantId, deletedAt: null },
+    })
+    if (!existing) throw new NotFoundError("Cliente não encontrado.")
+    await prisma.customer.update({
+      where: { id: existing.id },
+      data: { deletedAt: new Date() },
+    })
+    await recordAuditLog({
+      tenantId: actor.tenantId,
+      actorUserId: actor.userId,
+      actorEmail: actor.email,
+      action: "CUSTOMER_DELETED",
+      entityType: "CUSTOMER",
+      entityId: existing.id,
+      ipAddress: actor.ipAddress,
+    })
+    return NextResponse.json({ ok: true })
+  } catch (error) {
+    return handleApiError(error, "DELETE /api/customers/[id]")
   }
 }

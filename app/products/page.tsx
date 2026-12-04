@@ -8,9 +8,11 @@ import {
   Loader2,
   Package,
   PackagePlus,
+  Pencil,
   Plus,
   Search,
   Sparkles,
+  Trash2,
   Upload,
 } from "lucide-react"
 import { toast } from "sonner"
@@ -19,9 +21,12 @@ import {
   ProfizaProductCard,
   type ProfizaProductItem,
 } from "@/components/profiza/product-card"
+import { ProfizaConfirmationDialog } from "@/components/profiza/confirmation-dialog"
 import { ProfizaEmptyState } from "@/components/profiza/empty-state"
 import { ProfizaErrorState } from "@/components/profiza/error-state"
 import { ProfizaLoadingState } from "@/components/profiza/loading-state"
+import { RequirePermission } from "@/components/profiza/require-permission"
+import { useDebounce } from "@/hooks/use-debounce"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -59,6 +64,12 @@ import {
 } from "@/components/ui/table"
 import { useAuth } from "@/hooks/use-auth"
 import { apiFetch } from "@/lib/api-client"
+import { compressImageBeforeUpload } from "@/lib/utils/client-compress"
+import {
+  estimateBase64Bytes,
+  formatFileBytes,
+  isBase64DataUri,
+} from "@/lib/utils/media-validation"
 import { formatBRL, formatDateTimeBR, parseBRLToCents } from "@/lib/utils/format"
 
 interface CategoryItem {
@@ -103,6 +114,14 @@ interface StockMoveItem {
   actor: { name: string } | null
 }
 
+const STOCK_MOVE_LABELS: Record<string, string> = {
+  IN: "Entrada",
+  OUT: "Saída",
+  ADJUSTMENT: "Ajuste",
+  ORDER_DEDUCTION: "Baixa de pedido",
+  ORDER_RETURN: "Estorno de pedido",
+}
+
 export default function ProductsPage() {
   const { hasPermission } = useAuth()
   const [products, setProducts] = React.useState<ProfizaProductItem[]>([])
@@ -114,6 +133,7 @@ export default function ProductsPage() {
   const [error, setError] = React.useState<string | null>(null)
 
   const [search, setSearch] = React.useState("")
+  const debouncedSearch = useDebounce(search, 300)
   const [categoryFilter, setCategoryFilter] = React.useState("all")
   const [lowStockOnly, setLowStockOnly] = React.useState(false)
 
@@ -143,10 +163,18 @@ export default function ProductsPage() {
   const [stockQty, setStockQty] = React.useState("10")
   const [stockReason, setStockReason] = React.useState("")
 
-  // Category modal
+  // Category modal (create & edit)
   const [catDialogOpen, setCatDialogOpen] = React.useState(false)
+  const [editingCategory, setEditingCategory] = React.useState<CategoryItem | null>(null)
   const [catName, setCatName] = React.useState("")
   const [catDesc, setCatDesc] = React.useState("")
+
+  // Combo modal
+  const [comboDialogOpen, setComboDialogOpen] = React.useState(false)
+  const [comboName, setComboName] = React.useState("")
+  const [comboDesc, setComboDesc] = React.useState("")
+  const [comboPrice, setComboPrice] = React.useState("")
+  const [comboProductIds, setComboProductIds] = React.useState<Record<string, number>>({})
 
   // Modifier group modal
   const [modDialogOpen, setModDialogOpen] = React.useState(false)
@@ -160,7 +188,7 @@ export default function ProductsPage() {
   const loadAll = React.useCallback(async () => {
     try {
       const sp = new URLSearchParams({ pageSize: "100" })
-      if (search.trim()) sp.set("search", search.trim())
+      if (debouncedSearch.trim()) sp.set("search", debouncedSearch.trim())
       if (categoryFilter !== "all") sp.set("categoryId", categoryFilter)
       if (lowStockOnly) sp.set("lowStock", "true")
 
@@ -182,7 +210,7 @@ export default function ProductsPage() {
     } finally {
       setLoading(false)
     }
-  }, [categoryFilter, lowStockOnly, search])
+  }, [categoryFilter, debouncedSearch, lowStockOnly])
 
   React.useEffect(() => {
     let cancelled = false
@@ -238,14 +266,34 @@ export default function ProductsPage() {
     if (!file) return
     setUploadingImg(true)
     try {
+      const originalBytes = file.size
+      const prepared = await compressImageBeforeUpload(file, {
+        maxWidth: 1000,
+        maxHeight: 1000,
+        quality: 0.8,
+      })
       const form = new FormData()
-      form.append("file", file)
-      const res = await apiFetch<{ url: string }>("/api/uploads", {
+      form.append("file", prepared)
+      form.append("purpose", "product")
+      const res = await apiFetch<{
+        url: string
+        compressedSize?: number
+        provider?: string
+      }>("/api/uploads", {
         method: "POST",
         body: form,
       })
       setPImageUrl(res.url)
-      toast.success("Imagem enviada com sucesso!")
+      const finalBytes = res.compressedSize ?? prepared.size
+      const savedPct =
+        originalBytes > 0
+          ? Math.max(0, Math.round(((originalBytes - finalBytes) / originalBytes) * 100))
+          : 0
+      toast.success(
+        savedPct > 5
+          ? `Imagem comprimida em Base64 (${formatFileBytes(originalBytes)} → ${formatFileBytes(finalBytes)} · -${savedPct}%)`
+          : `Imagem otimizada em Base64 (${formatFileBytes(finalBytes)})`
+      )
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Falha no upload da imagem.")
     } finally {
@@ -284,7 +332,7 @@ export default function ProductsPage() {
           method: "POST",
           body: JSON.stringify(payload),
         })
-        toast.success("Produto cadastrado no PostgreSQL!")
+        toast.success("Produto cadastrado com sucesso!")
       }
       setProdDialogOpen(false)
       await loadAll()
@@ -319,21 +367,84 @@ export default function ProductsPage() {
     }
   }
 
-  const handleCreateCategory = async (e: React.FormEvent) => {
+  const openNewCategory = () => {
+    setEditingCategory(null)
+    setCatName("")
+    setCatDesc("")
+    setCatDialogOpen(true)
+  }
+
+  const openEditCategory = (cat: CategoryItem) => {
+    setEditingCategory(cat)
+    setCatName(cat.name)
+    setCatDesc(cat.description || "")
+    setCatDialogOpen(true)
+  }
+
+  const handleSaveCategory = async (e: React.FormEvent) => {
     e.preventDefault()
     setSaving(true)
     try {
-      await apiFetch("/api/categories", {
-        method: "POST",
-        body: JSON.stringify({ name: catName, description: catDesc || null }),
-      })
-      toast.success("Categoria criada!")
+      if (editingCategory) {
+        await apiFetch(`/api/categories/${editingCategory.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ name: catName, description: catDesc || null }),
+        })
+        toast.success("Categoria atualizada!")
+      } else {
+        await apiFetch("/api/categories", {
+          method: "POST",
+          body: JSON.stringify({ name: catName, description: catDesc || null }),
+        })
+        toast.success("Categoria criada!")
+      }
       setCatDialogOpen(false)
+      setEditingCategory(null)
       setCatName("")
       setCatDesc("")
       await loadAll()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Erro ao criar categoria.")
+      toast.error(err instanceof Error ? err.message : "Erro ao salvar categoria.")
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleDeleteCategory = async (cat: CategoryItem) => {
+    await apiFetch(`/api/categories/${cat.id}`, { method: "DELETE" })
+    toast.success(`Categoria "${cat.name}" removida.`)
+    await loadAll()
+  }
+
+  const handleCreateCombo = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const items = Object.entries(comboProductIds)
+      .filter(([, qty]) => qty > 0)
+      .map(([productId, quantity]) => ({ productId, quantity }))
+    if (items.length === 0) {
+      toast.error("Selecione ao menos um produto para o combo.")
+      return
+    }
+    setSaving(true)
+    try {
+      await apiFetch("/api/combos", {
+        method: "POST",
+        body: JSON.stringify({
+          name: comboName,
+          description: comboDesc || null,
+          priceCents: parseBRLToCents(comboPrice),
+          items,
+        }),
+      })
+      toast.success("Combo criado com sucesso!")
+      setComboDialogOpen(false)
+      setComboName("")
+      setComboDesc("")
+      setComboPrice("")
+      setComboProductIds({})
+      await loadAll()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Erro ao criar combo.")
     } finally {
       setSaving(false)
     }
@@ -397,7 +508,7 @@ export default function ProductsPage() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => setCatDialogOpen(true)}
+                onClick={openNewCategory}
               >
                 <FolderPlus className="size-4" />
                 <span className="hidden sm:inline">Categoria</span>
@@ -410,6 +521,7 @@ export default function ProductsPage() {
           )}
         </header>
 
+        <RequirePermission permission="products:read">
         <main className="mx-auto w-full max-w-[1440px] p-4 sm:p-6">
           {error ? (
             <ProfizaErrorState description={error} onRetry={() => void loadAll()} />
@@ -499,6 +611,7 @@ export default function ProductsPage() {
                         key={product.id}
                         product={product}
                         canWrite={hasPermission("products:write")}
+                        canManageStock={hasPermission("stock:manage")}
                         canDelete={hasPermission("products:delete")}
                         onEdit={openEditProduct}
                         onStock={(p) => {
@@ -537,22 +650,68 @@ export default function ProductsPage() {
                 )}
               </TabsContent>
 
-              <TabsContent value="categories">
-                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                  {categories.map((cat) => (
-                    <Card key={cat.id} className="rounded-[8px]">
-                      <CardHeader className="flex-row items-center justify-between pb-2">
-                        <CardTitle className="text-sm">{cat.name}</CardTitle>
-                        <Badge variant="secondary">
-                          {cat._count?.products ?? 0} itens
-                        </Badge>
-                      </CardHeader>
-                      <CardContent className="text-xs text-muted-foreground">
-                        {cat.description || "Sem descrição cadastrada."}
-                      </CardContent>
-                    </Card>
-                  ))}
-                </div>
+              <TabsContent value="categories" className="space-y-4">
+                {hasPermission("products:write") && (
+                  <Button size="sm" onClick={openNewCategory}>
+                    <FolderPlus className="mr-1.5 size-4" />
+                    Nova categoria
+                  </Button>
+                )}
+                {categories.length === 0 ? (
+                  <ProfizaEmptyState
+                    icon={Layers}
+                    title="Nenhuma categoria cadastrada"
+                    description="Organize seus produtos em categorias para facilitar a navegação no cardápio."
+                  />
+                ) : (
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    {categories.map((cat) => (
+                      <Card key={cat.id} className="rounded-[8px]">
+                        <CardHeader className="flex-row items-center justify-between gap-2 pb-2">
+                          <CardTitle className="truncate text-sm">{cat.name}</CardTitle>
+                          <div className="flex items-center gap-1">
+                            <Badge variant="secondary">
+                              {cat._count?.products ?? 0} itens
+                            </Badge>
+                            {hasPermission("products:write") && (
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="size-7"
+                                aria-label="Editar categoria"
+                                onClick={() => openEditCategory(cat)}
+                              >
+                                <Pencil className="size-3.5" />
+                              </Button>
+                            )}
+                            {hasPermission("products:delete") && (
+                              <ProfizaConfirmationDialog
+                                trigger={
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    className="size-7 text-destructive hover:text-destructive"
+                                    aria-label="Remover categoria"
+                                  >
+                                    <Trash2 className="size-3.5" />
+                                  </Button>
+                                }
+                                title="Remover categoria"
+                                description={`Deseja remover a categoria "${cat.name}"? Os produtos vinculados permanecerão no catálogo sem categoria.`}
+                                confirmLabel="Remover"
+                                destructive
+                                onConfirm={() => handleDeleteCategory(cat)}
+                              />
+                            )}
+                          </div>
+                        </CardHeader>
+                        <CardContent className="text-xs text-muted-foreground">
+                          {cat.description || "Sem descrição cadastrada."}
+                        </CardContent>
+                      </Card>
+                    ))}
+                  </div>
+                )}
               </TabsContent>
 
               <TabsContent value="modifiers" className="space-y-4">
@@ -592,12 +751,26 @@ export default function ProductsPage() {
                 </div>
               </TabsContent>
 
-              <TabsContent value="combos">
+              <TabsContent value="combos" className="space-y-4">
+                {hasPermission("products:write") && (
+                  <Button size="sm" onClick={() => setComboDialogOpen(true)}>
+                    <Plus className="mr-1.5 size-4" />
+                    Novo combo
+                  </Button>
+                )}
                 {combos.length === 0 ? (
                   <ProfizaEmptyState
                     icon={Package}
                     title="Nenhum combo cadastrado"
                     description="Crie combos promocionais combinando produtos do catálogo."
+                    actionLabel={
+                      hasPermission("products:write") ? "Criar combo" : undefined
+                    }
+                    onAction={
+                      hasPermission("products:write")
+                        ? () => setComboDialogOpen(true)
+                        : undefined
+                    }
                   />
                 ) : (
                   <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
@@ -630,6 +803,13 @@ export default function ProductsPage() {
               </TabsContent>
 
               <TabsContent value="stock">
+                {stockMoves.length === 0 ? (
+                  <ProfizaEmptyState
+                    icon={Boxes}
+                    title="Nenhuma movimentação registrada"
+                    description="As entradas, saídas e baixas automáticas de estoque aparecerão aqui."
+                  />
+                ) : (
                 <Card className="overflow-hidden rounded-[8px]">
                   <Table>
                     <TableHeader>
@@ -650,7 +830,9 @@ export default function ProductsPage() {
                           </TableCell>
                           <TableCell className="font-medium">{m.product.name}</TableCell>
                           <TableCell>
-                            <Badge variant="outline">{m.type}</Badge>
+                            <Badge variant="outline">
+                              {STOCK_MOVE_LABELS[m.type] || m.type}
+                            </Badge>
                           </TableCell>
                           <TableCell
                             className={
@@ -674,10 +856,12 @@ export default function ProductsPage() {
                     </TableBody>
                   </Table>
                 </Card>
+                )}
               </TabsContent>
             </Tabs>
           )}
         </main>
+        </RequirePermission>
 
         {/* Product Create/Edit Dialog */}
         <Dialog open={prodDialogOpen} onOpenChange={setProdDialogOpen}>
@@ -687,7 +871,7 @@ export default function ProductsPage() {
                 {editingProduct ? "Editar produto" : "Novo produto"}
               </DialogTitle>
               <DialogDescription>
-                Os dados são persistidos no PostgreSQL e sincronizados com o E-Cardápio.
+                Os dados são sincronizados automaticamente com os pedidos e com o E-Cardápio.
               </DialogDescription>
             </DialogHeader>
             <form className="space-y-3" onSubmit={handleSaveProduct}>
@@ -793,27 +977,77 @@ export default function ProductsPage() {
 
               <div className="space-y-1.5">
                 <label className="block text-xs font-medium">Imagem do produto</label>
-                <div className="flex items-center gap-2">
-                  <Input
-                    value={pImageUrl}
-                    onChange={(e) => setPImageUrl(e.target.value)}
-                    placeholder="URL ou faça upload ao lado"
-                  />
-                  <label className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-[8px] border px-3 text-xs font-medium hover:bg-muted">
-                    {uploadingImg ? (
-                      <Loader2 className="size-3.5 animate-spin" />
-                    ) : (
-                      <Upload className="size-3.5" />
-                    )}
-                    Upload
-                    <input
-                      type="file"
-                      accept="image/jpeg,image/png,image/webp"
-                      className="hidden"
-                      onChange={(e) => void handleImageUpload(e.target.files?.[0])}
+                {pImageUrl && isBase64DataUri(pImageUrl) ? (
+                  <div className="flex items-center justify-between gap-3 rounded-[8px] border bg-muted/30 p-2">
+                    <div className="flex items-center gap-2.5">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={pImageUrl}
+                        alt="Preview"
+                        className="size-11 rounded object-cover"
+                      />
+                      <div className="text-xs">
+                        <p className="font-medium">Imagem comprimida (Base64)</p>
+                        <p className="text-[11px] text-muted-foreground">
+                          {formatFileBytes(estimateBase64Bytes(pImageUrl))}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <label className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-[8px] border bg-background px-2.5 text-xs font-medium hover:bg-muted">
+                        {uploadingImg ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <Upload className="size-3.5" />
+                        )}
+                        Trocar
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp,image/gif"
+                          className="hidden"
+                          onChange={(e) => {
+                            void handleImageUpload(e.target.files?.[0])
+                            e.target.value = ""
+                          }}
+                        />
+                      </label>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-8 text-xs text-destructive hover:text-destructive"
+                        onClick={() => setPImageUrl("")}
+                      >
+                        Remover
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <Input
+                      value={pImageUrl}
+                      onChange={(e) => setPImageUrl(e.target.value)}
+                      placeholder="URL ou faça upload (compressão automática)"
                     />
-                  </label>
-                </div>
+                    <label className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] border px-3 text-xs font-medium hover:bg-muted">
+                      {uploadingImg ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="size-3.5" />
+                      )}
+                      Upload
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp,image/gif"
+                        className="hidden"
+                        onChange={(e) => {
+                          void handleImageUpload(e.target.files?.[0])
+                          e.target.value = ""
+                        }}
+                      />
+                    </label>
+                  </div>
+                )}
               </div>
 
               {modifierGroups.length > 0 && (
@@ -905,10 +1139,14 @@ export default function ProductsPage() {
               <Input
                 type="number"
                 required
-                min={1}
+                min={stockType === "ADJUSTMENT" ? 0 : 1}
                 value={stockQty}
                 onChange={(e) => setStockQty(e.target.value)}
-                placeholder="Quantidade"
+                placeholder={
+                  stockType === "ADJUSTMENT"
+                    ? "Novo saldo em estoque (permite 0)"
+                    : "Quantidade"
+                }
               />
               <Input
                 required
@@ -936,9 +1174,11 @@ export default function ProductsPage() {
         <Dialog open={catDialogOpen} onOpenChange={setCatDialogOpen}>
           <DialogContent>
             <DialogHeader>
-              <DialogTitle>Nova categoria</DialogTitle>
+              <DialogTitle>
+                {editingCategory ? "Editar categoria" : "Nova categoria"}
+              </DialogTitle>
             </DialogHeader>
-            <form className="space-y-3" onSubmit={handleCreateCategory}>
+            <form className="space-y-3" onSubmit={handleSaveCategory}>
               <Input
                 required
                 value={catName}
@@ -959,7 +1199,102 @@ export default function ProductsPage() {
                   Cancelar
                 </Button>
                 <Button type="submit" disabled={saving}>
-                  Criar categoria
+                  {editingCategory ? "Salvar alterações" : "Criar categoria"}
+                </Button>
+              </DialogFooter>
+            </form>
+          </DialogContent>
+        </Dialog>
+
+        {/* Combo Dialog */}
+        <Dialog open={comboDialogOpen} onOpenChange={setComboDialogOpen}>
+          <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+            <DialogHeader>
+              <DialogTitle>Novo combo promocional</DialogTitle>
+              <DialogDescription>
+                Combine itens do catálogo com preço promocional único.
+              </DialogDescription>
+            </DialogHeader>
+            <form className="space-y-3" onSubmit={handleCreateCombo}>
+              <Input
+                required
+                value={comboName}
+                onChange={(e) => setComboName(e.target.value)}
+                placeholder="Nome do combo (ex.: Combo Casal) *"
+              />
+              <Input
+                required
+                value={comboPrice}
+                onChange={(e) => setComboPrice(e.target.value)}
+                placeholder="Preço do combo (R$, ex.: 89,90) *"
+              />
+              <Textarea
+                value={comboDesc}
+                onChange={(e) => setComboDesc(e.target.value)}
+                placeholder="Descrição do combo (opcional)"
+              />
+              <div>
+                <label className="mb-1.5 block text-xs font-medium">
+                  Produtos incluídos *
+                </label>
+                <div className="max-h-48 space-y-1.5 overflow-y-auto rounded-[8px] border p-2">
+                  {products.map((p) => {
+                    const qty = comboProductIds[p.id] ?? 0
+                    return (
+                      <div
+                        key={p.id}
+                        className="flex items-center justify-between gap-2 text-xs"
+                      >
+                        <span className="truncate">
+                          {p.emoji} {p.name}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="outline"
+                            className="size-6"
+                            onClick={() =>
+                              setComboProductIds((prev) => ({
+                                ...prev,
+                                [p.id]: Math.max(0, (prev[p.id] ?? 0) - 1),
+                              }))
+                            }
+                          >
+                            -
+                          </Button>
+                          <span className="w-5 text-center font-semibold">{qty}</span>
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="outline"
+                            className="size-6"
+                            onClick={() =>
+                              setComboProductIds((prev) => ({
+                                ...prev,
+                                [p.id]: Math.min(20, (prev[p.id] ?? 0) + 1),
+                              }))
+                            }
+                          >
+                            +
+                          </Button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setComboDialogOpen(false)}
+                >
+                  Cancelar
+                </Button>
+                <Button type="submit" disabled={saving}>
+                  {saving && <Loader2 className="mr-1.5 size-4 animate-spin" />}
+                  Salvar combo
                 </Button>
               </DialogFooter>
             </form>

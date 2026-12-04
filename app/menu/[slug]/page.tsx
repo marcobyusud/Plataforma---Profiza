@@ -46,7 +46,23 @@ import {
 } from "@/components/ui/sheet"
 import { Skeleton } from "@/components/ui/skeleton"
 import { apiFetch } from "@/lib/api-client"
+import { copyToClipboardSafe } from "@/lib/utils/download"
 import { formatBRL } from "@/lib/utils/format"
+
+const PAYMENT_METHOD_LABELS: Record<string, string> = {
+  PIX: "Pix",
+  CREDIT_CARD: "Cartão de crédito",
+  DEBIT_CARD: "Cartão de débito",
+  CASH: "Dinheiro",
+  ON_DELIVERY: "Pagamento na entrega",
+  ON_PICKUP: "Pagamento na retirada",
+}
+
+const PUBLICATION_STATUS_LABELS: Record<string, string> = {
+  DRAFT: "em rascunho",
+  PAUSED: "pausado",
+  ARCHIVED: "arquivado",
+}
 
 interface PublicProduct {
   id: string
@@ -220,7 +236,15 @@ export default function PublicMenuPage() {
             }),
           })
           setCart(cartRes.cart)
-          setFulfillmentType(cartRes.cart.fulfillmentType)
+          const deliveryAllowed = menuRes.store.deliveryEnabled !== false
+          const pickupAllowed = menuRes.store.pickupEnabled !== false
+          const nextFulfillment =
+            cartRes.cart.fulfillmentType === "DELIVERY" && !deliveryAllowed && pickupAllowed
+              ? "PICKUP"
+              : cartRes.cart.fulfillmentType === "PICKUP" && !pickupAllowed && deliveryAllowed
+                ? "DELIVERY"
+                : cartRes.cart.fulfillmentType
+          setFulfillmentType(nextFulfillment)
           setPaymentMethod(cartRes.cart.paymentMethod)
           if (cartRes.cart.customerName) setCustomerName(cartRes.cart.customerName)
           if (cartRes.cart.customerPhone) setCustomerPhone(cartRes.cart.customerPhone)
@@ -288,6 +312,11 @@ export default function PublicMenuPage() {
     return customProduct.effectivePriceCents + (variant?.priceDeltaCents ?? 0) + modsCents
   }, [customProduct, selectedModifiers, selectedVariantId])
 
+  const cartSessionHeaders = React.useCallback(
+    () => ({ "x-cart-session": getOrCreateSessionId(slug) }),
+    [slug]
+  )
+
   const handleAddToCart = async () => {
     if (!customProduct || !cart) return
     setAddingToCart(true)
@@ -301,6 +330,7 @@ export default function PublicMenuPage() {
         {
           method: "POST",
           skipAuthRedirect: true,
+          headers: cartSessionHeaders(),
           body: JSON.stringify({
             sessionId: getOrCreateSessionId(slug),
             productId: customProduct.id,
@@ -321,6 +351,41 @@ export default function PublicMenuPage() {
     }
   }
 
+  const handleAddComboToCart = async (
+    combo: PublicMenuResponse["combos"][number]
+  ) => {
+    if (!cart || combo.items.length === 0) return
+    setAddingToCart(true)
+    try {
+      let latestCart = cart
+      for (const item of combo.items) {
+        const res = await apiFetch<{ cart: PublicCart }>(
+          `/api/public/carts/${cart.id}/items`,
+          {
+            method: "POST",
+            skipAuthRedirect: true,
+            headers: cartSessionHeaders(),
+            body: JSON.stringify({
+              sessionId: getOrCreateSessionId(slug),
+              productId: item.productId,
+              quantity: item.quantity,
+              observations: `Parte do combo: ${combo.name}`,
+            }),
+          }
+        )
+        latestCart = res.cart
+      }
+      setCart(latestCart)
+      toast.success(`Itens do combo "${combo.name}" adicionados à sacola!`)
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Não foi possível adicionar o combo."
+      )
+    } finally {
+      setAddingToCart(false)
+    }
+  }
+
   const updateItemQty = async (itemId: string, nextQty: number) => {
     if (!cart) return
     try {
@@ -330,11 +395,16 @@ export default function PublicMenuPage() {
           ? await apiFetch<{ cart: PublicCart }>(url, {
               method: "DELETE",
               skipAuthRedirect: true,
+              headers: cartSessionHeaders(),
             })
           : await apiFetch<{ cart: PublicCart }>(url, {
               method: "PATCH",
               skipAuthRedirect: true,
-              body: JSON.stringify({ quantity: nextQty }),
+              headers: cartSessionHeaders(),
+              body: JSON.stringify({
+                sessionId: getOrCreateSessionId(slug),
+                quantity: nextQty,
+              }),
             })
       setCart(res.cart)
     } catch (err) {
@@ -344,6 +414,15 @@ export default function PublicMenuPage() {
 
   const handleCheckoutWhatsApp = async () => {
     if (!cart || cart.items.length === 0) return
+    const minOrderCents = menu?.store.minOrderCents ?? 0
+    if (minOrderCents > 0 && cart.subtotalCents < minOrderCents) {
+      toast.error(
+        `Pedido mínimo de ${formatBRL(minOrderCents)}. Faltam ${formatBRL(
+          minOrderCents - cart.subtotalCents
+        )}.`
+      )
+      return
+    }
     setSubmittingHandoff(true)
     try {
       // Save delivery/payment preferences on server first
@@ -352,7 +431,9 @@ export default function PublicMenuPage() {
         {
           method: "PATCH",
           skipAuthRedirect: true,
+          headers: cartSessionHeaders(),
           body: JSON.stringify({
+            sessionId: getOrCreateSessionId(slug),
             fulfillmentType,
             paymentMethod,
             customerName: customerName || null,
@@ -369,7 +450,12 @@ export default function PublicMenuPage() {
       // Generate secure server-side handoff reference (`PF-XXXXXX`)
       const res = await apiFetch<{ handoff: HandoffResult }>(
         `/api/public/carts/${cart.id}/handoffs`,
-        { method: "POST", skipAuthRedirect: true }
+        {
+          method: "POST",
+          skipAuthRedirect: true,
+          headers: cartSessionHeaders(),
+          body: JSON.stringify({ sessionId: getOrCreateSessionId(slug) }),
+        }
       )
       setHandoff(res.handoff)
       setCartOpen(false)
@@ -439,7 +525,8 @@ export default function PublicMenuPage() {
             <Store className="mx-auto size-10 text-primary" />
             <h1 className="text-lg font-semibold">{menu.store.title}</h1>
             <p className="text-sm text-muted-foreground">
-              Nosso cardápio digital está temporariamente pausado ({menu.publicationStatus}).
+              Nosso cardápio digital está temporariamente{" "}
+              {PUBLICATION_STATUS_LABELS[menu.publicationStatus] || "indisponível"}.
               Tente novamente em breve!
             </p>
           </CardContent>
@@ -509,9 +596,16 @@ export default function PublicMenuPage() {
                     {menu.store.openingHoursText}
                   </span>
                 )}
-                <span>
-                  Entrega: {formatBRL(menu.store.deliveryFeeCents ?? 0)}
-                </span>
+                {menu.store.deliveryEnabled !== false && (
+                  <span>
+                    Entrega: {formatBRL(menu.store.deliveryFeeCents ?? 0)}
+                  </span>
+                )}
+                {(menu.store.minOrderCents ?? 0) > 0 && (
+                  <span>
+                    Pedido mínimo: {formatBRL(menu.store.minOrderCents ?? 0)}
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -631,9 +725,13 @@ export default function PublicMenuPage() {
                   size="sm"
                   variant="outline"
                   className="gap-1.5 bg-white"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(handoff.prefilledMessage)
-                    toast.success("Mensagem copiada! Cole no WhatsApp da loja.")
+                  onClick={async () => {
+                    const ok = await copyToClipboardSafe(handoff.prefilledMessage)
+                    if (ok) {
+                      toast.success("Mensagem copiada! Cole no WhatsApp da loja.")
+                    } else {
+                      toast.error("Não foi possível copiar automaticamente.")
+                    }
                   }}
                 >
                   <Copy className="size-3.5" />
@@ -654,10 +752,68 @@ export default function PublicMenuPage() {
 
       {/* Catalog Grid */}
       <main className="mx-auto max-w-6xl space-y-6 px-4 py-6">
+        {menu.store.isOpen === false && (
+          <Card className="rounded-xl border-amber-200 bg-amber-50/70 dark:border-amber-900 dark:bg-amber-950/30">
+            <CardContent className="py-3 text-center text-xs font-medium text-amber-800 dark:text-amber-200">
+              A loja está fechada no momento. Você pode consultar o cardápio e montar sua sacola para enviar quando reabrirmos.
+            </CardContent>
+          </Card>
+        )}
+
+        {menu.combos.length > 0 && activeCategory === "all" && !search.trim() && (
+          <section className="space-y-3">
+            <h2 className="text-base font-bold tracking-tight">Combos especiais</h2>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {menu.combos.map((combo) => (
+                <Card key={combo.id} className="overflow-hidden rounded-xl border-primary/20">
+                  <CardContent className="flex h-full flex-col justify-between p-4">
+                    <div>
+                      <div className="flex items-start justify-between gap-2">
+                        <h3 className="text-sm font-semibold">{combo.name}</h3>
+                        <Badge className="shrink-0 bg-emerald-600 text-[10px] text-white">
+                          Combo
+                        </Badge>
+                      </div>
+                      {combo.description && (
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          {combo.description}
+                        </p>
+                      )}
+                      <ul className="mt-2 space-y-0.5 text-xs text-muted-foreground">
+                        {combo.items.map((ci) => (
+                          <li key={ci.productId}>
+                            {ci.emoji} {ci.quantity}x {ci.name}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                    <div className="mt-3 flex items-center justify-between gap-2 pt-2">
+                      <span className="text-sm font-bold">
+                        {formatBRL(combo.priceCents)}
+                      </span>
+                      <Button
+                        size="sm"
+                        disabled={addingToCart}
+                        className="h-8 rounded-lg px-3 text-xs text-white"
+                        style={{ backgroundColor: accent }}
+                        onClick={() => void handleAddComboToCart(combo)}
+                      >
+                        Adicionar combo
+                      </Button>
+                    </div>
+                  </CardContent>
+                </Card>
+              ))}
+            </div>
+          </section>
+        )}
+
         {filteredProducts.length === 0 ? (
           <Card className="rounded-xl border-dashed">
             <CardContent className="py-12 text-center text-sm text-muted-foreground">
-              Nenhum produto encontrado para &ldquo;{search}&rdquo;.
+              {search.trim()
+                ? `Nenhum produto encontrado para "${search}".`
+                : "Nenhum produto disponível nesta categoria."}
             </CardContent>
           </Card>
         ) : (
@@ -982,6 +1138,7 @@ export default function PublicMenuPage() {
                     <Button
                       type="button"
                       size="sm"
+                      disabled={menu.store.deliveryEnabled === false}
                       variant={fulfillmentType === "DELIVERY" ? "default" : "outline"}
                       onClick={() => setFulfillmentType("DELIVERY")}
                     >
@@ -990,6 +1147,7 @@ export default function PublicMenuPage() {
                     <Button
                       type="button"
                       size="sm"
+                      disabled={menu.store.pickupEnabled === false}
                       variant={fulfillmentType === "PICKUP" ? "default" : "outline"}
                       onClick={() => setFulfillmentType("PICKUP")}
                     >
@@ -1039,7 +1197,9 @@ export default function PublicMenuPage() {
                       onValueChange={(v) => setPaymentMethod(v ?? "PIX")}
                     >
                       <SelectTrigger className="w-full">
-                        <SelectValue>{paymentMethod}</SelectValue>
+                        <SelectValue>
+                          {PAYMENT_METHOD_LABELS[paymentMethod] || paymentMethod}
+                        </SelectValue>
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="PIX">Pix</SelectItem>
@@ -1083,9 +1243,20 @@ export default function PublicMenuPage() {
                   </span>
                 </div>
               </div>
+              {(menu.store.minOrderCents ?? 0) > 0 &&
+                cart.subtotalCents < (menu.store.minOrderCents ?? 0) && (
+                  <p className="rounded-lg bg-amber-50 px-3 py-2 text-center text-xs font-medium text-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                    Pedido mínimo: {formatBRL(menu.store.minOrderCents ?? 0)} — faltam{" "}
+                    {formatBRL((menu.store.minOrderCents ?? 0) - cart.subtotalCents)}
+                  </p>
+                )}
               <Button
                 className="h-11 w-full gap-2 rounded-xl bg-emerald-600 text-sm font-semibold text-white hover:bg-emerald-700"
-                disabled={submittingHandoff}
+                disabled={
+                  submittingHandoff ||
+                  ((menu.store.minOrderCents ?? 0) > 0 &&
+                    cart.subtotalCents < (menu.store.minOrderCents ?? 0))
+                }
                 onClick={() => void handleCheckoutWhatsApp()}
               >
                 {submittingHandoff ? (

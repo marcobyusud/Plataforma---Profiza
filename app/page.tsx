@@ -2,6 +2,7 @@
 
 import * as React from "react"
 import Link from "next/link"
+import { useRouter } from "next/navigation"
 import {
   ChevronRight,
   CircleDollarSign,
@@ -11,7 +12,6 @@ import {
   ShoppingBag,
   Users,
 } from "lucide-react"
-import { toast } from "sonner"
 import { AppSidebar } from "@/components/layout/app-sidebar"
 import {
   ProfizaDashboardChart,
@@ -22,10 +22,12 @@ import { ProfizaStatusBadge } from "@/components/profiza/status-badge"
 import { ProfizaEmptyState } from "@/components/profiza/empty-state"
 import { ProfizaErrorState } from "@/components/profiza/error-state"
 import { ProfizaLoadingState } from "@/components/profiza/loading-state"
+import { RequirePermission } from "@/components/profiza/require-permission"
 import type { ProfizaOrderSummary } from "@/components/profiza/order-card"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Skeleton } from "@/components/ui/skeleton"
 import {
   Select,
   SelectContent,
@@ -49,6 +51,7 @@ import {
 import { useAuth } from "@/hooks/use-auth"
 import { useRealtimeEvents } from "@/hooks/use-realtime"
 import { apiFetch } from "@/lib/api-client"
+import { downloadAuthenticatedCsv } from "@/lib/utils/download"
 import { formatBRL, formatRelativeTime, getInitials } from "@/lib/utils/format"
 
 interface ReportResponse {
@@ -76,18 +79,30 @@ const PRESET_LABELS: Record<string, string> = {
 }
 
 export default function Home() {
-  const { user } = useAuth()
+  const router = useRouter()
+  const { user, hasPermission } = useAuth()
   const [preset, setPreset] = React.useState("7d")
   const [report, setReport] = React.useState<ReportResponse | null>(null)
   const [recentOrders, setRecentOrders] = React.useState<ProfizaOrderSummary[]>([])
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState<string | null>(null)
 
+  const canReadDashboard = hasPermission("dashboard:read")
+  const canReadOrders = hasPermission("orders:read")
+
   const loadData = React.useCallback(async () => {
+    if (!canReadDashboard) {
+      setLoading(false)
+      return
+    }
     try {
       const [rep, ord] = await Promise.all([
-        apiFetch<ReportResponse>(`/api/reports?preset=${preset}`),
-        apiFetch<{ items: ProfizaOrderSummary[] }>("/api/orders?pageSize=6"),
+        apiFetch<ReportResponse>(`/api/reports?preset=${preset}&scope=dashboard`),
+        canReadOrders
+          ? apiFetch<{ items: ProfizaOrderSummary[] }>("/api/orders?pageSize=6").catch(
+              () => ({ items: [] })
+            )
+          : Promise.resolve({ items: [] }),
       ])
       setError(null)
       setReport(rep)
@@ -96,12 +111,12 @@ export default function Home() {
       setError(
         err instanceof Error
           ? err.message
-          : "Não foi possível carregar o painel do PostgreSQL."
+          : "Não foi possível carregar os indicadores do painel."
       )
     } finally {
       setLoading(false)
     }
-  }, [preset])
+  }, [preset, canReadDashboard, canReadOrders])
 
   React.useEffect(() => {
     let cancelled = false
@@ -135,7 +150,11 @@ export default function Home() {
 
   const statusCounts = report?.statusCounts ?? {}
   const activeStatuses = [
-    { label: "Novo", count: statusCounts.NEW ?? 0, color: "bg-blue-500" },
+    {
+      label: "Novo / Aguardando",
+      count: (statusCounts.NEW ?? 0) + (statusCounts.AWAITING_CONFIRMATION ?? 0),
+      color: "bg-blue-500",
+    },
     {
       label: "Confirmado / Preparo",
       count: (statusCounts.CONFIRMED ?? 0) + (statusCounts.PREPARING ?? 0),
@@ -154,8 +173,10 @@ export default function Home() {
   )
 
   const handleExport = () => {
-    window.open(`/api/reports?preset=${preset}&format=csv`, "_blank")
-    toast.success("Exportando relatório CSV...")
+    void downloadAuthenticatedCsv(
+      `/api/reports?preset=${preset}&format=csv`,
+      `profiza-relatorio-${preset}.csv`
+    )
   }
 
   return (
@@ -197,13 +218,16 @@ export default function Home() {
             >
               <RefreshCcw className="size-4" />
             </Button>
-            <Button size="sm" className="h-9 gap-2" onClick={handleExport}>
-              <Download className="size-4" />
-              <span className="hidden sm:inline">Exportar relatório</span>
-            </Button>
+            {hasPermission("reports:export") && (
+              <Button size="sm" className="h-9 gap-2" onClick={handleExport}>
+                <Download className="size-4" />
+                <span className="hidden sm:inline">Exportar relatório</span>
+              </Button>
+            )}
           </div>
         </header>
 
+        <RequirePermission permission="dashboard:read">
         <main className="mx-auto w-full max-w-[1440px] px-4 py-6 sm:px-6 lg:px-8">
           <section className="mb-6">
             <p className="text-xs font-medium uppercase tracking-[0.08em] text-muted-foreground">
@@ -264,17 +288,23 @@ export default function Home() {
                         Receita diária real · {report?.period.label || PRESET_LABELS[preset]}
                       </p>
                     </div>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="text-xs text-primary"
-                      render={<Link href="/reports" />}
-                    >
-                      Análise completa
-                    </Button>
+                    {hasPermission("reports:read") && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="text-xs text-primary"
+                        render={<Link href="/reports" />}
+                      >
+                        Análise completa
+                      </Button>
+                    )}
                   </CardHeader>
                   <CardContent>
-                    <ProfizaDashboardChart data={report?.dailySeries ?? []} />
+                    {loading ? (
+                      <Skeleton className="h-[260px] w-full rounded-[8px]" />
+                    ) : (
+                      <ProfizaDashboardChart data={report?.dailySeries ?? []} />
+                    )}
                   </CardContent>
                 </Card>
 
@@ -283,34 +313,39 @@ export default function Home() {
                     <CardTitle>Status dos pedidos</CardTitle>
                   </CardHeader>
                   <CardContent className="space-y-5">
-                    {activeStatuses.map((row) => (
-                      <div key={row.label}>
-                        <div className="mb-2 flex items-center justify-between text-xs">
-                          <span className="font-medium">{row.label}</span>
-                          <span className="text-muted-foreground">
-                            {row.count} {row.count === 1 ? "pedido" : "pedidos"}
-                          </span>
+                    {loading ? (
+                      <ProfizaLoadingState rows={4} />
+                    ) : (
+                      activeStatuses.map((row) => (
+                        <div key={row.label}>
+                          <div className="mb-2 flex items-center justify-between text-xs">
+                            <span className="font-medium">{row.label}</span>
+                            <span className="text-muted-foreground">
+                              {row.count} {row.count === 1 ? "pedido" : "pedidos"}
+                            </span>
+                          </div>
+                          <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+                            <div
+                              className={`h-full rounded-full ${row.color}`}
+                              style={{
+                                width: `${Math.round((row.count / totalStatusCount) * 100)}%`,
+                              }}
+                            />
+                          </div>
                         </div>
-                        <div className="h-1.5 overflow-hidden rounded-full bg-muted">
-                          <div
-                            className={`h-full rounded-full ${row.color}`}
-                            style={{
-                              width: `${Math.round((row.count / totalStatusCount) * 100)}%`,
-                            }}
-                          />
-                        </div>
-                      </div>
-                    ))}
+                      ))
+                    )}
                   </CardContent>
                 </Card>
               </section>
 
+              {canReadOrders && (
               <Card className="mt-4 overflow-hidden rounded-[8px] ring-border shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
                 <CardHeader className="flex-row items-center justify-between">
                   <div>
                     <CardTitle>Pedidos recentes</CardTitle>
                     <p className="mt-1 text-xs text-muted-foreground">
-                      Últimas movimentações registradas no PostgreSQL
+                      Últimas movimentações da sua operação
                     </p>
                   </div>
                   <Button
@@ -349,7 +384,11 @@ export default function Home() {
                       </TableHeader>
                       <TableBody>
                         {recentOrders.map((order) => (
-                          <TableRow key={order.id}>
+                          <TableRow
+                            key={order.id}
+                            className="cursor-pointer"
+                            onClick={() => router.push("/orders")}
+                          >
                             <TableCell className="pl-6 font-medium">
                               {order.code}
                             </TableCell>
@@ -382,9 +421,11 @@ export default function Home() {
                   )}
                 </CardContent>
               </Card>
+              )}
             </>
           )}
         </main>
+        </RequirePermission>
       </SidebarInset>
     </SidebarProvider>
   )

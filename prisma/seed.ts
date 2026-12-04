@@ -32,6 +32,15 @@ function dec(cents: number): Prisma.Decimal {
 }
 
 export async function runSeed(client: PrismaClient = prisma) {
+  if (
+    process.env.NODE_ENV === "production" &&
+    process.env.ALLOW_PROD_SEED !== "true"
+  ) {
+    throw new Error(
+      "Seed bloqueado em produção para evitar criação de contas demo. Para forçar intencionalmente, defina ALLOW_PROD_SEED=true."
+    )
+  }
+
   // 1. Always upsert RolePermission catalog
   for (const [role, def] of Object.entries(DEFAULT_ROLE_MATRIX)) {
     await client.rolePermission.upsert({

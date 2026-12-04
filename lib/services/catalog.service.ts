@@ -413,15 +413,30 @@ export async function updateProduct(
   }
 
   const updated = await prisma.$transaction(async (tx) => {
+    if (input.categoryId) {
+      const cat = await tx.category.findFirst({
+        where: { id: input.categoryId, tenantId: actor.tenantId, deletedAt: null },
+        select: { id: true },
+      })
+      if (!cat) {
+        throw new NotFoundError("Categoria selecionada não pertence a este estabelecimento.")
+      }
+    }
+
     const nextPriceCents =
       input.priceCents !== undefined
         ? input.priceCents
         : decimalToCents(existing.price)
+    const nextPromoCents =
+      input.promoPriceCents !== undefined
+        ? input.promoPriceCents
+        : existing.promoPrice !== null
+          ? decimalToCents(existing.promoPrice)
+          : null
 
     if (
-      input.promoPriceCents !== undefined &&
-      input.promoPriceCents !== null &&
-      (input.promoPriceCents < 0 || input.promoPriceCents > nextPriceCents)
+      nextPromoCents !== null &&
+      (nextPromoCents < 0 || nextPromoCents > nextPriceCents)
     ) {
       throw new ValidationError(
         "O preço promocional deve ser positivo e menor ou igual ao preço regular."
@@ -571,11 +586,18 @@ export async function adjustProductStock(
     reason: string
   }
 ) {
-  if (!Number.isInteger(input.quantity) || input.quantity === 0) {
-    throw new ValidationError("Quantidade de movimentação deve ser um número inteiro diferente de zero.")
+  if (!Number.isInteger(input.quantity)) {
+    throw new ValidationError("Quantidade de movimentação deve ser um número inteiro.")
+  }
+  if (input.type === StockMovementType.ADJUSTMENT && input.quantity < 0) {
+    throw new ValidationError("O saldo de ajuste direto não pode ser negativo.")
+  }
+  if (input.type !== StockMovementType.ADJUSTMENT && input.quantity === 0) {
+    throw new ValidationError("Quantidade de movimentação deve ser diferente de zero.")
   }
 
   const result = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM products WHERE id = ${productId} AND tenant_id = ${actor.tenantId} FOR UPDATE`
     const product = await tx.product.findFirst({
       where: { id: productId, tenantId: actor.tenantId, deletedAt: null },
     })

@@ -393,6 +393,7 @@ model Session {
 
   @@index([userId])
   @@index([tenantId])
+  @@index([expiresAt])
   @@map("sessions")
 }
 
@@ -406,6 +407,7 @@ model PasswordReset {
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  @@index([expiresAt])
   @@map("password_resets")
 }
 
@@ -419,6 +421,7 @@ model EmailVerification {
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  @@index([expiresAt])
   @@map("email_verifications")
 }
 
@@ -1068,7 +1071,7 @@ model Payment {
   customerId      String?         @map("customer_id")
   provider        PaymentProvider @default(MANUAL)
   externalId      String?         @map("external_id")
-  idempotencyKey  String?         @unique @map("idempotency_key")
+  idempotencyKey  String?         @map("idempotency_key")
   method          PaymentMethod
   status          PaymentStatus   @default(PENDING)
   amount          Decimal         @db.Decimal(12, 2)
@@ -1091,6 +1094,7 @@ model Payment {
   customer Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
   refunds  Refund[]
 
+  @@unique([tenantId, idempotencyKey])
   @@index([tenantId, status, createdAt])
   @@index([orderId])
   @@index([provider, externalId])

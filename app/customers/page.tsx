@@ -12,6 +12,8 @@ import { ProfizaEmptyState } from "@/components/profiza/empty-state"
 import { ProfizaErrorState } from "@/components/profiza/error-state"
 import { ProfizaLoadingState } from "@/components/profiza/loading-state"
 import { ProfizaPagination } from "@/components/profiza/pagination"
+import { RequirePermission } from "@/components/profiza/require-permission"
+import { useDebounce } from "@/hooks/use-debounce"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -84,6 +86,7 @@ export default function CustomersPage() {
     totalPages: 1,
   })
   const [search, setSearch] = React.useState("")
+  const debouncedSearch = useDebounce(search, 300)
   const [segment, setSegment] = React.useState("ALL")
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState<string | null>(null)
@@ -93,6 +96,7 @@ export default function CustomersPage() {
     React.useState<CustomerDetailData | null>(null)
 
   const [createOpen, setCreateOpen] = React.useState(false)
+  const [editingCustomerId, setEditingCustomerId] = React.useState<string | null>(null)
   const [saving, setSaving] = React.useState(false)
   const [name, setName] = React.useState("")
   const [phone, setPhone] = React.useState("")
@@ -115,7 +119,7 @@ export default function CustomersPage() {
           pageSize: "20",
           segment,
         })
-        if (search.trim()) sp.set("search", search.trim())
+        if (debouncedSearch.trim()) sp.set("search", debouncedSearch.trim())
         const res = await apiFetch<{
           items: CustomerRow[]
           pagination: typeof pagination
@@ -129,7 +133,7 @@ export default function CustomersPage() {
         setLoading(false)
       }
     },
-    [search, segment]
+    [debouncedSearch, segment]
   )
 
   React.useEffect(() => {
@@ -154,50 +158,104 @@ export default function CustomersPage() {
     }
   }
 
+  const openCreateModal = () => {
+    setEditingCustomerId(null)
+    setName("")
+    setPhone("")
+    setEmail("")
+    setCpf("")
+    setNotes("")
+    setTagsText("")
+    setNewSegment("NEW")
+    setStreet("")
+    setNumber("")
+    setNeighborhood("")
+    setCity("São Paulo")
+    setStateUf("SP")
+    setCreateOpen(true)
+  }
+
+  const openEditModal = (c: CustomerDetailData) => {
+    setEditingCustomerId(c.id)
+    setName(c.name)
+    setPhone(c.phone)
+    setEmail(c.email || "")
+    setCpf("")
+    setNotes(c.notes || "")
+    setTagsText(c.tags.join(", "))
+    setNewSegment(c.segment || "NEW")
+    setStreet("")
+    setNumber("")
+    setNeighborhood("")
+    setCreateOpen(true)
+  }
+
   const handleCreateCustomer = async (e: React.FormEvent) => {
     e.preventDefault()
     setSaving(true)
     try {
-      await apiFetch("/api/customers", {
-        method: "POST",
-        body: JSON.stringify({
-          name,
-          phone,
-          email: email || null,
-          cpf: cpf || null,
-          notes: notes || null,
-          segment: newSegment,
-          tags: tagsText
-            .split(",")
-            .map((t) => t.trim())
-            .filter(Boolean),
-          ...(street.trim() && number.trim() && neighborhood.trim()
-            ? {
-                address: {
-                  street,
-                  number,
-                  neighborhood,
-                  city,
-                  state: stateUf,
-                },
-              }
-            : {}),
-        }),
-      })
-      toast.success("Cliente cadastrado com sucesso!")
-      setCreateOpen(false)
-      setName("")
-      setPhone("")
-      setEmail("")
-      setCpf("")
-      setNotes("")
-      setTagsText("")
-      setStreet("")
-      setNumber("")
-      setNeighborhood("")
-      await loadCustomers(1)
+      const tags = tagsText
+        .split(",")
+        .map((t) => t.trim())
+        .filter(Boolean)
+
+      if (editingCustomerId) {
+        await apiFetch(`/api/customers/${editingCustomerId}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            name,
+            phone,
+            email: email || null,
+            ...(cpf.trim() ? { cpf: cpf.trim() } : {}),
+            notes: notes || null,
+            segment: newSegment,
+            tags,
+          }),
+        })
+        toast.success("Dados do cliente atualizados!")
+        setCreateOpen(false)
+        const updatedId = editingCustomerId
+        setEditingCustomerId(null)
+        await Promise.all([loadCustomers(pagination.page), openDetail(updatedId)])
+      } else {
+        await apiFetch("/api/customers", {
+          method: "POST",
+          body: JSON.stringify({
+            name,
+            phone,
+            email: email || null,
+            cpf: cpf || null,
+            notes: notes || null,
+            segment: newSegment,
+            tags,
+            ...(street.trim() && number.trim() && neighborhood.trim()
+              ? {
+                  address: {
+                    street,
+                    number,
+                    neighborhood,
+                    city,
+                    state: stateUf,
+                  },
+                }
+              : {}),
+          }),
+        })
+        toast.success("Cliente cadastrado com sucesso!")
+        setCreateOpen(false)
+        setName("")
+        setPhone("")
+        setEmail("")
+        setCpf("")
+        setNotes("")
+        setTagsText("")
+        setStreet("")
+        setNumber("")
+        setNeighborhood("")
+        await loadCustomers(1)
+      }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Erro ao cadastrar cliente.")
+      toast.error(err instanceof Error ? err.message : "Erro ao salvar cliente.")
     } finally {
       setSaving(false)
     }
@@ -218,13 +276,14 @@ export default function CustomersPage() {
             </div>
           </div>
           {hasPermission("customers:write") && (
-            <Button size="sm" onClick={() => setCreateOpen(true)}>
+            <Button size="sm" onClick={openCreateModal}>
               <UserPlus className="size-4" />
               <span className="hidden sm:inline">Adicionar cliente</span>
             </Button>
           )}
         </header>
 
+        <RequirePermission permission="customers:read">
         <main className="mx-auto w-full max-w-[1440px] p-4 sm:p-6">
           {error ? (
             <ProfizaErrorState
@@ -280,7 +339,7 @@ export default function CustomersPage() {
                       }
                       onAction={
                         hasPermission("customers:write")
-                          ? () => setCreateOpen(true)
+                          ? openCreateModal
                           : undefined
                       }
                     />
@@ -381,50 +440,103 @@ export default function CustomersPage() {
             </Card>
           )}
         </main>
+        </RequirePermission>
 
         {/* Customer Details Drawer */}
         <ProfizaCustomerDetails
           open={detailOpen}
           onOpenChange={setDetailOpen}
           customer={selectedDetail}
-          onToggleBlock={async (c) => {
-            await apiFetch(`/api/customers/${c.id}`, {
-              method: "PATCH",
-              body: JSON.stringify({ isBlocked: !c.isBlocked }),
-            })
-            toast.success(c.isBlocked ? "Cliente desbloqueado." : "Cliente bloqueado.")
-            await openDetail(c.id)
-            await loadCustomers(pagination.page)
-          }}
-          onExportLgpd={async (c) => {
-            const data = await apiFetch(`/api/customers/${c.id}/lgpd`)
-            const blob = new Blob([JSON.stringify(data, null, 2)], {
-              type: "application/json",
-            })
-            const url = URL.createObjectURL(blob)
-            const a = document.createElement("a")
-            a.href = url
-            a.download = `lgpd-cliente-${c.id.slice(0, 8)}.json`
-            a.click()
-            URL.revokeObjectURL(url)
-            toast.success("Relatório LGPD exportado!")
-          }}
-          onAnonymizeLgpd={async (c) => {
-            await apiFetch(`/api/customers/${c.id}/lgpd`, {
-              method: "POST",
-              body: JSON.stringify({ reason: "Solicitação de exclusão LGPD" }),
-            })
-            toast.success("Dados pessoais anonimizados conforme LGPD.")
-            setDetailOpen(false)
-            await loadCustomers(pagination.page)
-          }}
+          onEdit={hasPermission("customers:write") ? openEditModal : undefined}
+          onAddAddress={
+            hasPermission("customers:write")
+              ? async (c, addr) => {
+                  try {
+                    await apiFetch(`/api/customers/${c.id}`, {
+                      method: "POST",
+                      body: JSON.stringify(addr),
+                    })
+                    toast.success("Endereço adicionado!")
+                    await openDetail(c.id)
+                  } catch (err) {
+                    toast.error(
+                      err instanceof Error ? err.message : "Erro ao salvar endereço."
+                    )
+                    throw err
+                  }
+                }
+              : undefined
+          }
+          onToggleBlock={
+            hasPermission("customers:write")
+              ? async (c) => {
+                  try {
+                    await apiFetch(`/api/customers/${c.id}`, {
+                      method: "PATCH",
+                      body: JSON.stringify({ isBlocked: !c.isBlocked }),
+                    })
+                    toast.success(
+                      c.isBlocked ? "Cliente desbloqueado." : "Cliente bloqueado."
+                    )
+                    await openDetail(c.id)
+                    await loadCustomers(pagination.page)
+                  } catch (err) {
+                    toast.error(
+                      err instanceof Error
+                        ? err.message
+                        : "Não foi possível atualizar o status do cliente."
+                    )
+                  }
+                }
+              : undefined
+          }
+          onExportLgpd={
+            hasPermission("customers:lgpd")
+              ? async (c) => {
+                  try {
+                    const data = await apiFetch(`/api/customers/${c.id}/lgpd`)
+                    const blob = new Blob([JSON.stringify(data, null, 2)], {
+                      type: "application/json",
+                    })
+                    const url = URL.createObjectURL(blob)
+                    const a = document.createElement("a")
+                    a.href = url
+                    a.download = `lgpd-cliente-${c.id.slice(0, 8)}.json`
+                    a.click()
+                    URL.revokeObjectURL(url)
+                    toast.success("Relatório LGPD exportado!")
+                  } catch (err) {
+                    toast.error(
+                      err instanceof Error
+                        ? err.message
+                        : "Erro ao exportar relatório LGPD."
+                    )
+                  }
+                }
+              : undefined
+          }
+          onAnonymizeLgpd={
+            hasPermission("customers:lgpd")
+              ? async (c) => {
+                  await apiFetch(`/api/customers/${c.id}/lgpd`, {
+                    method: "POST",
+                    body: JSON.stringify({ reason: "Solicitação de exclusão LGPD" }),
+                  })
+                  toast.success("Dados pessoais anonimizados conforme LGPD.")
+                  setDetailOpen(false)
+                  await loadCustomers(pagination.page)
+                }
+              : undefined
+          }
         />
 
         {/* Create Customer Dialog */}
         <Dialog open={createOpen} onOpenChange={setCreateOpen}>
           <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
             <DialogHeader>
-              <DialogTitle>Novo cliente</DialogTitle>
+              <DialogTitle>
+                {editingCustomerId ? "Editar cliente" : "Novo cliente"}
+              </DialogTitle>
               <DialogDescription>
                 O telefone é normalizado automaticamente para evitar duplicidade no CRM.
               </DialogDescription>
@@ -475,34 +587,36 @@ export default function CustomersPage() {
                 onChange={(e) => setTagsText(e.target.value)}
                 placeholder="Tags separadas por vírgula (ex.: VIP, Almoço)"
               />
-              <div className="grid gap-2 sm:grid-cols-3">
-                <Input
-                  value={street}
-                  onChange={(e) => setStreet(e.target.value)}
-                  placeholder="Rua (opcional)"
-                  className="sm:col-span-2"
-                />
-                <Input
-                  value={number}
-                  onChange={(e) => setNumber(e.target.value)}
-                  placeholder="Nº"
-                />
-                <Input
-                  value={neighborhood}
-                  onChange={(e) => setNeighborhood(e.target.value)}
-                  placeholder="Bairro"
-                />
-                <Input
-                  value={city}
-                  onChange={(e) => setCity(e.target.value)}
-                  placeholder="Cidade"
-                />
-                <Input
-                  value={stateUf}
-                  onChange={(e) => setStateUf(e.target.value)}
-                  placeholder="UF"
-                />
-              </div>
+              {!editingCustomerId && (
+                <div className="grid gap-2 sm:grid-cols-3">
+                  <Input
+                    value={street}
+                    onChange={(e) => setStreet(e.target.value)}
+                    placeholder="Rua (opcional)"
+                    className="sm:col-span-2"
+                  />
+                  <Input
+                    value={number}
+                    onChange={(e) => setNumber(e.target.value)}
+                    placeholder="Nº"
+                  />
+                  <Input
+                    value={neighborhood}
+                    onChange={(e) => setNeighborhood(e.target.value)}
+                    placeholder="Bairro"
+                  />
+                  <Input
+                    value={city}
+                    onChange={(e) => setCity(e.target.value)}
+                    placeholder="Cidade"
+                  />
+                  <Input
+                    value={stateUf}
+                    onChange={(e) => setStateUf(e.target.value)}
+                    placeholder="UF"
+                  />
+                </div>
+              )}
               <Textarea
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}

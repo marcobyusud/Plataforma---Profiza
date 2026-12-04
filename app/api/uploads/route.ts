@@ -1,8 +1,8 @@
-import fs from "node:fs/promises"
-import path from "node:path"
 import { NextResponse, type NextRequest } from "next/server"
 import { requireAuth, validateOriginForMutation } from "@/lib/auth/session"
-import { generateToken } from "@/lib/security/crypto"
+import { checkRateLimit } from "@/lib/security/rate-limit"
+import { uploadTenantFile } from "@/lib/storage/storage.service"
+import type { MediaPurpose } from "@/lib/storage/media-compression"
 import { handleApiError, ValidationError } from "@/lib/errors"
 
 const ALLOWED_MIME: Record<string, string> = {
@@ -16,9 +16,18 @@ const ALLOWED_MIME: Record<string, string> = {
   "audio/webm": ".webm",
 }
 
-const MAX_SIZE_BYTES = 5 * 1024 * 1024 // 5MB
+const VALID_PURPOSES = new Set<MediaPurpose>([
+  "product",
+  "logo",
+  "banner",
+  "chat",
+  "default",
+])
 
-function verifyMagicBytes(mime: string, buf: Buffer): boolean {
+const MAX_IMAGE_INPUT_BYTES = 10 * 1024 * 1024 // 10 MB raw photo -> compressed to ~40-150 KB WebP Base64
+const MAX_OTHER_INPUT_BYTES = 3 * 1024 * 1024 // 3 MB for PDF / audio
+
+export function verifyMagicBytes(mime: string, buf: Buffer): boolean {
   if (buf.length < 4) return false
   if (mime === "image/jpeg") return buf[0] === 0xff && buf[1] === 0xd8
   if (mime === "image/png") {
@@ -33,29 +42,51 @@ function verifyMagicBytes(mime: string, buf: Buffer): boolean {
     )
   }
   if (mime === "application/pdf") return buf.toString("ascii", 0, 4) === "%PDF"
-  return true
+  if (mime === "audio/ogg") return buf.toString("ascii", 0, 4) === "OggS"
+  if (mime === "audio/webm") {
+    // EBML header: 1A 45 DF A3
+    return buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3
+  }
+  if (mime === "audio/mpeg") {
+    // ID3 tag or MPEG sync frame (FF FB / FF F3 / FF F2 / FF E3)
+    const isId3 = buf.toString("ascii", 0, 3) === "ID3"
+    const isFrameSync = buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0
+    return isId3 || isFrameSync
+  }
+  return false
 }
 
 export async function POST(req: NextRequest) {
   try {
     validateOriginForMutation(req)
     const actor = await requireAuth(req)
+    checkRateLimit(`uploads:${actor.tenantId}:${actor.userId}`, 30, 5 * 60 * 1000)
 
     const formData = await req.formData()
     const file = formData.get("file")
+    const scope = String(formData.get("scope") || "public")
+    const rawPurpose = String(formData.get("purpose") || "default") as MediaPurpose
+    const purpose: MediaPurpose = VALID_PURPOSES.has(rawPurpose)
+      ? rawPurpose
+      : "default"
+
     if (!(file instanceof File)) {
       throw new ValidationError("Nenhum arquivo enviado.")
-    }
-
-    if (file.size === 0 || file.size > MAX_SIZE_BYTES) {
-      throw new ValidationError("Arquivo deve ter entre 1 byte e 5 MB.")
     }
 
     const ext = ALLOWED_MIME[file.type]
     if (!ext) {
       throw new ValidationError(
-        "Tipo de arquivo não permitido. Aceitos: JPG, PNG, WEBP, GIF, PDF, MP3, OGG."
+        "Tipo de arquivo não permitido. Aceitos: JPG, PNG, WEBP, GIF, PDF, MP3, OGG, WEBM."
       )
+    }
+
+    const maxBytes = file.type.startsWith("image/")
+      ? MAX_IMAGE_INPUT_BYTES
+      : MAX_OTHER_INPUT_BYTES
+    if (file.size === 0 || file.size > maxBytes) {
+      const limitLabel = file.type.startsWith("image/") ? "10 MB" : "3 MB"
+      throw new ValidationError(`Arquivo deve ter entre 1 byte e ${limitLabel}.`)
     }
 
     const arrayBuffer = await file.arrayBuffer()
@@ -64,18 +95,29 @@ export async function POST(req: NextRequest) {
       throw new ValidationError("Conteúdo do arquivo não corresponde ao tipo informado.")
     }
 
-    const safeTenantFolder = actor.tenantId.replace(/[^a-zA-Z0-9_-]/g, "")
-    const filename = `${Date.now()}-${generateToken(8)}${ext}`
-    const dir = path.join(process.cwd(), "public", "uploads", safeTenantFolder)
-    await fs.mkdir(dir, { recursive: true })
-    await fs.writeFile(path.join(dir, filename), buffer)
+    const visibility =
+      scope === "private" || file.type === "application/pdf" ? "private" : "public"
+
+    const stored = await uploadTenantFile({
+      tenantId: actor.tenantId,
+      buffer,
+      mimeType: file.type,
+      extension: ext,
+      visibility,
+      purpose,
+    })
 
     return NextResponse.json(
       {
-        url: `/uploads/${safeTenantFolder}/${filename}`,
+        url: stored.url,
+        provider: stored.provider,
         filename: file.name,
-        mimeType: file.type,
-        size: file.size,
+        mimeType: stored.mimeType,
+        size: stored.compressedSize,
+        originalSize: stored.originalSize,
+        compressedSize: stored.compressedSize,
+        base64Size: stored.base64Size,
+        savingsPercent: stored.savingsPercent,
       },
       { status: 201 }
     )

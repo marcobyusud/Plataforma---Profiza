@@ -3,13 +3,14 @@ import { z } from "zod"
 import { requirePermission, validateOriginForMutation } from "@/lib/auth/session"
 import { deleteProduct, updateProduct } from "@/lib/services/catalog.service"
 import { handleApiError } from "@/lib/errors"
+import { mediaUrlSchema } from "@/lib/utils/media-validation"
 
 const updateSchema = z.object({
   name: z.string().min(2).max(140).optional(),
   description: z.string().max(1000).nullable().optional(),
   categoryId: z.string().nullable().optional(),
   sku: z.string().max(60).nullable().optional(),
-  imageUrl: z.string().max(500).nullable().optional(),
+  imageUrl: mediaUrlSchema,
   emoji: z.string().max(12).optional(),
   priceCents: z.number().int().min(0).optional(),
   promoPriceCents: z.number().int().min(0).nullable().optional(),

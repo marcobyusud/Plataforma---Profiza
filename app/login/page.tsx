@@ -28,7 +28,11 @@ type AuthMode = "login" | "register" | "forgot" | "reset"
 export default function LoginPage() {
   const router = useRouter()
   const { refresh } = useAuth()
-  const [mode, setMode] = React.useState<AuthMode>("login")
+  const [mode, setMode] = React.useState<AuthMode>(() => {
+    if (typeof window === "undefined") return "login"
+    const params = new URLSearchParams(window.location.search)
+    return params.get("mode") === "reset" && params.get("token") ? "reset" : "login"
+  })
   const [loading, setLoading] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
   const [info, setInfo] = React.useState<string | null>(null)
@@ -38,29 +42,62 @@ export default function LoginPage() {
   const [name, setName] = React.useState("")
   const [companyName, setCompanyName] = React.useState("")
   const [phone, setPhone] = React.useState("")
-  const [resetToken, setResetToken] = React.useState("")
+  const [resetToken, setResetToken] = React.useState(() => {
+    if (typeof window === "undefined") return ""
+    const params = new URLSearchParams(window.location.search)
+    return params.get("mode") === "reset" ? params.get("token") || "" : ""
+  })
   const [newPassword, setNewPassword] = React.useState("")
 
-  const getNextUrl = () => {
-    if (typeof window === "undefined") return "/"
+  // Handle ?mode=verify&token=... deep link from transactional verification emails
+  React.useEffect(() => {
+    if (typeof window === "undefined") return
+    const params = new URLSearchParams(window.location.search)
+    const urlMode = params.get("mode")
+    const token = params.get("token")
+    if (urlMode === "verify" && token) {
+      void apiFetch<{ message: string }>("/api/auth/verify-email", {
+        method: "POST",
+        skipAuthRedirect: true,
+        body: JSON.stringify({ token }),
+      })
+        .then((res) => {
+          setInfo(res.message)
+          toast.success(res.message)
+        })
+        .catch((err) => {
+          setError(
+            err instanceof Error ? err.message : "Link de verificação inválido ou expirado."
+          )
+        })
+    }
+  }, [])
+
+  const getNextUrl = (fallback = "/") => {
+    if (typeof window === "undefined") return fallback
     const params = new URLSearchParams(window.location.search)
     const next = params.get("next")
-    return next && next.startsWith("/") ? next : "/"
+    if (next && next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/\\")) {
+      return next
+    }
+    return fallback
   }
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault()
     setError(null)
+    setInfo(null)
     setLoading(true)
     try {
-      await apiFetch("/api/auth/login", {
+      const res = await apiFetch<{ defaultRoute?: string }>("/api/auth/login", {
         method: "POST",
         skipAuthRedirect: true,
         body: JSON.stringify({ email, password }),
       })
-      await refresh()
+      const refreshed = await refresh({ force: true })
       toast.success("Login realizado com sucesso!")
-      router.push(getNextUrl())
+      const destination = getNextUrl(res.defaultRoute || refreshed?.defaultRoute || "/")
+      router.push(destination)
     } catch (err) {
       setError(err instanceof Error ? err.message : "Falha na autenticação.")
     } finally {
@@ -71,6 +108,7 @@ export default function LoginPage() {
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault()
     setError(null)
+    setInfo(null)
     setLoading(true)
     try {
       await apiFetch("/api/auth/register", {
@@ -78,7 +116,7 @@ export default function LoginPage() {
         skipAuthRedirect: true,
         body: JSON.stringify({ name, email, password, companyName, phone }),
       })
-      await refresh()
+      await refresh({ force: true })
       toast.success("Conta e ambiente criados com sucesso!")
       router.push("/")
     } catch (err) {
@@ -105,11 +143,8 @@ export default function LoginPage() {
       setInfo(res.message)
       if (res.devResetToken) {
         setResetToken(res.devResetToken)
-        setMode("reset")
-        toast.info("Token de recuperação gerado (ambiente sem SMTP).")
-      } else {
-        setMode("reset")
       }
+      setMode("reset")
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erro ao solicitar recuperação.")
     } finally {
@@ -161,7 +196,7 @@ export default function LoginPage() {
             </div>
           )}
           {info && (
-            <div className="rounded-[8px] border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700">
+            <div className="rounded-[8px] border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-300">
               {info}
             </div>
           )}

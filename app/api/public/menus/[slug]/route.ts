@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { getPublicMenuBySlug } from "@/lib/services/menu.service"
-import { getCurrentActor } from "@/lib/auth/session"
+import { getCurrentActor, extractRequestMeta } from "@/lib/auth/session"
+import { checkRateLimit } from "@/lib/security/rate-limit"
 import { handleApiError } from "@/lib/errors"
 
 export async function GET(
@@ -8,17 +9,26 @@ export async function GET(
   context: { params: Promise<{ slug: string }> }
 ) {
   try {
+    const meta = await extractRequestMeta(req)
+    checkRateLimit(`public-menu:${meta.ipAddress}`, 120, 60 * 1000)
+
     const { slug } = await context.params
     const sp = req.nextUrl.searchParams
     const previewRequested = sp.get("preview") === "true"
-    let allowPreview = false
+    let previewActorTenantId: string | null = null
+    let previewIsSuperAdmin = false
     if (previewRequested) {
       const actor = await getCurrentActor(req)
-      allowPreview = Boolean(actor)
+      if (actor) {
+        previewActorTenantId = actor.tenantId
+        previewIsSuperAdmin = actor.isSuperAdmin
+      }
     }
 
     const data = await getPublicMenuBySlug(slug, {
-      allowPreview,
+      allowPreview: Boolean(previewActorTenantId || previewIsSuperAdmin),
+      previewActorTenantId,
+      previewIsSuperAdmin,
       sessionId: sp.get("sessionId") || undefined,
     })
 

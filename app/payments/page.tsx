@@ -9,6 +9,7 @@ import {
   Copy,
   CreditCard,
   Download,
+  ExternalLink,
   Loader2,
   Plus,
   RefreshCcw,
@@ -23,6 +24,8 @@ import { ProfizaEmptyState } from "@/components/profiza/empty-state"
 import { ProfizaErrorState } from "@/components/profiza/error-state"
 import { ProfizaLoadingState } from "@/components/profiza/loading-state"
 import { ProfizaPagination } from "@/components/profiza/pagination"
+import { ProfizaConfirmationDialog } from "@/components/profiza/confirmation-dialog"
+import { RequirePermission } from "@/components/profiza/require-permission"
 import {
   PAYMENT_METHOD_LABELS,
   type ProfizaOrderSummary,
@@ -60,8 +63,26 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { useAuth } from "@/hooks/use-auth"
+import { useDebounce } from "@/hooks/use-debounce"
+import { useRealtimeEvents } from "@/hooks/use-realtime"
 import { apiFetch } from "@/lib/api-client"
-import { formatBRL, formatDateTimeBR, parseBRLToCents } from "@/lib/utils/format"
+import { copyToClipboardSafe, downloadAuthenticatedCsv } from "@/lib/utils/download"
+import { formatBRL, formatDateTimeBR, parseBRLStrict } from "@/lib/utils/format"
+
+const PAYMENT_STATUS_LABELS: Record<string, string> = {
+  ALL: "Todos status",
+  PENDING: "Pendente",
+  APPROVED: "Aprovado",
+  REFUNDED: "Estornado",
+  PARTIALLY_REFUNDED: "Estorno parcial",
+  REJECTED: "Recusado",
+}
+
+const PROVIDER_LABELS: Record<string, string> = {
+  MANUAL: "Manual / Presencial",
+  MERCADO_PAGO: "Mercado Pago",
+  PAGARME: "Pagar.me",
+}
 
 interface PaymentRow {
   id: string
@@ -100,7 +121,9 @@ export default function PaymentsPage() {
     totalPages: 1,
   })
   const [search, setSearch] = React.useState("")
+  const debouncedSearch = useDebounce(search, 300)
   const [statusFilter, setStatusFilter] = React.useState("ALL")
+  const [methodFilter, setMethodFilter] = React.useState("ALL")
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState<string | null>(null)
 
@@ -110,6 +133,7 @@ export default function PaymentsPage() {
   const [selectedOrderId, setSelectedOrderId] = React.useState("")
   const [chargeMethod, setChargeMethod] = React.useState("PIX")
   const [chargeProvider, setChargeProvider] = React.useState("MANUAL")
+  const [payerEmail, setPayerEmail] = React.useState("")
   const [saving, setSaving] = React.useState(false)
 
   // Refund modal
@@ -124,8 +148,9 @@ export default function PaymentsPage() {
           page: String(page),
           pageSize: "25",
           status: statusFilter,
+          method: methodFilter,
         })
-        if (search.trim()) sp.set("search", search.trim())
+        if (debouncedSearch.trim()) sp.set("search", debouncedSearch.trim())
         const res = await apiFetch<{
           summary: typeof summary
           items: PaymentRow[]
@@ -141,7 +166,7 @@ export default function PaymentsPage() {
         setLoading(false)
       }
     },
-    [search, statusFilter]
+    [debouncedSearch, statusFilter, methodFilter]
   )
 
   React.useEffect(() => {
@@ -154,15 +179,24 @@ export default function PaymentsPage() {
     }
   }, [loadPayments])
 
+  useRealtimeEvents((ev) => {
+    if (ev.type === "payment.updated") {
+      void loadPayments(pagination.page)
+    }
+  })
+
   const openChargeDialog = async () => {
     setChargeOpen(true)
+    setPayerEmail("")
     try {
       const res = await apiFetch<{ items: ProfizaOrderSummary[] }>(
         "/api/orders?pageSize=50"
       )
-      const eligible = res.items.filter((o) => o.status !== "CANCELLED")
+      const eligible = res.items.filter(
+        (o) => o.status !== "CANCELLED" && o.paymentStatus !== "PAID"
+      )
       setOrders(eligible)
-      if (eligible[0]) setSelectedOrderId(eligible[0].id)
+      setSelectedOrderId(eligible[0]?.id ?? "")
     } catch {
       toast.error("Não foi possível carregar os pedidos.")
     }
@@ -170,7 +204,10 @@ export default function PaymentsPage() {
 
   const handleCreateCharge = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!selectedOrderId) return
+    if (!selectedOrderId) {
+      toast.error("Selecione um pedido pendente de pagamento.")
+      return
+    }
     setSaving(true)
     try {
       await apiFetch("/api/payments", {
@@ -179,6 +216,7 @@ export default function PaymentsPage() {
           orderId: selectedOrderId,
           method: chargeMethod,
           provider: chargeProvider,
+          ...(payerEmail.trim() ? { payerEmail: payerEmail.trim() } : {}),
         }),
       })
       toast.success("Cobrança registrada!")
@@ -192,27 +230,36 @@ export default function PaymentsPage() {
   }
 
   const handleConfirmManual = async (paymentId: string) => {
-    try {
-      await apiFetch(`/api/payments/${paymentId}/confirm`, { method: "POST" })
-      toast.success("Pagamento confirmado e pedido atualizado!")
-      await loadPayments(pagination.page)
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Não foi possível confirmar.")
-    }
+    await apiFetch(`/api/payments/${paymentId}/confirm`, { method: "POST" })
+    toast.success("Pagamento confirmado e pedido atualizado!")
+    await loadPayments(pagination.page)
   }
 
   const handleRefund = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!refundTarget) return
+
+    let amountCents: number | undefined = undefined
+    if (refundAmount.trim() !== "") {
+      const parsed = parseBRLStrict(refundAmount)
+      if (parsed === null || parsed <= 0) {
+        toast.error("Informe um valor numérico válido maior que zero para o estorno.")
+        return
+      }
+      const maxRemaining = refundTarget.amountCents - refundTarget.refundedCents
+      if (parsed > maxRemaining) {
+        toast.error(`O valor máximo disponível para estorno é ${formatBRL(maxRemaining)}.`)
+        return
+      }
+      amountCents = parsed
+    }
+
     setSaving(true)
     try {
-      const amountCents = refundAmount.trim()
-        ? parseBRLToCents(refundAmount)
-        : undefined
       await apiFetch(`/api/payments/${refundTarget.id}/refund`, {
         method: "POST",
         body: JSON.stringify({
-          ...(amountCents ? { amountCents } : {}),
+          ...(amountCents !== undefined ? { amountCents } : {}),
           reason: refundReason,
         }),
       })
@@ -226,6 +273,19 @@ export default function PaymentsPage() {
     } finally {
       setSaving(false)
     }
+  }
+
+  const handleExportPayments = () => {
+    const sp = new URLSearchParams({
+      format: "csv",
+      status: statusFilter,
+      method: methodFilter,
+    })
+    if (debouncedSearch.trim()) sp.set("search", debouncedSearch.trim())
+    void downloadAuthenticatedCsv(
+      `/api/payments?${sp.toString()}`,
+      "profiza-pagamentos.csv"
+    )
   }
 
   return (
@@ -243,22 +303,26 @@ export default function PaymentsPage() {
             </div>
           </div>
           <div className="flex gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              render={<Link href="/admin" />}
-            >
-              <Settings2 className="size-4" />
-              <span className="hidden sm:inline">Gateways</span>
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => window.open("/api/reports?preset=30d&format=csv", "_blank")}
-            >
-              <Download className="size-4" />
-              <span className="hidden sm:inline">Exportar</span>
-            </Button>
+            {hasPermission("admin:integrations") && (
+              <Button
+                variant="outline"
+                size="sm"
+                render={<Link href="/admin" />}
+              >
+                <Settings2 className="size-4" />
+                <span className="hidden sm:inline">Gateways</span>
+              </Button>
+            )}
+            {hasPermission("reports:export") && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleExportPayments}
+              >
+                <Download className="size-4" />
+                <span className="hidden sm:inline">Exportar</span>
+              </Button>
+            )}
             {hasPermission("payments:create") && (
               <Button size="sm" onClick={() => void openChargeDialog()}>
                 <Plus className="size-4" />
@@ -268,13 +332,14 @@ export default function PaymentsPage() {
           </div>
         </header>
 
+        <RequirePermission permission="payments:read">
         <main className="mx-auto w-full max-w-[1440px] space-y-4 p-4 sm:p-6">
           <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
             <ProfizaMetricCard
               label="Volume aprovado"
               value={formatBRL(summary.grossCents)}
               change={`Taxas: ${formatBRL(summary.feesCents)}`}
-              comparisonLabel="no banco"
+              comparisonLabel="no período"
               icon={CircleDollarSign}
               loading={loading}
             />
@@ -322,9 +387,9 @@ export default function PaymentsPage() {
                     value={statusFilter}
                     onValueChange={(v) => setStatusFilter(v ?? "ALL")}
                   >
-                    <SelectTrigger className="h-8 w-36">
+                    <SelectTrigger className="h-8 w-40">
                       <SelectValue>
-                        {statusFilter === "ALL" ? "Todos status" : statusFilter}
+                        {PAYMENT_STATUS_LABELS[statusFilter] || statusFilter}
                       </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
@@ -334,6 +399,27 @@ export default function PaymentsPage() {
                       <SelectItem value="REFUNDED">Estornado</SelectItem>
                       <SelectItem value="PARTIALLY_REFUNDED">Estorno parcial</SelectItem>
                       <SelectItem value="REJECTED">Recusado</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <Select
+                    value={methodFilter}
+                    onValueChange={(v) => setMethodFilter(v ?? "ALL")}
+                  >
+                    <SelectTrigger className="h-8 w-40">
+                      <SelectValue>
+                        {methodFilter === "ALL"
+                          ? "Todos métodos"
+                          : PAYMENT_METHOD_LABELS[methodFilter] || methodFilter}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="ALL">Todos métodos</SelectItem>
+                      <SelectItem value="PIX">Pix</SelectItem>
+                      <SelectItem value="CREDIT_CARD">Cartão de crédito</SelectItem>
+                      <SelectItem value="DEBIT_CARD">Cartão de débito</SelectItem>
+                      <SelectItem value="CASH">Dinheiro</SelectItem>
+                      <SelectItem value="ON_DELIVERY">Na entrega</SelectItem>
+                      <SelectItem value="ON_PICKUP">Na retirada</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -406,28 +492,52 @@ export default function PaymentsPage() {
                                     size="icon"
                                     className="size-8"
                                     title="Copiar Pix"
-                                    onClick={() => {
-                                      void navigator.clipboard.writeText(
-                                        p.pixCopyPaste || ""
+                                    onClick={() =>
+                                      void copyToClipboardSafe(
+                                        p.pixCopyPaste || "",
+                                        "Código Pix copiado!"
                                       )
-                                      toast.success("Código Pix copiado!")
-                                    }}
+                                    }
                                   >
                                     <Copy className="size-3.5" />
+                                  </Button>
+                                )}
+                                {p.checkoutUrl && (
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    className="size-8"
+                                    title="Abrir link de pagamento"
+                                    render={
+                                      <a
+                                        href={p.checkoutUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                      />
+                                    }
+                                  >
+                                    <ExternalLink className="size-3.5" />
                                   </Button>
                                 )}
                                 {p.status === "PENDING" &&
                                   p.provider === "MANUAL" &&
                                   hasPermission("payments:confirm") && (
-                                    <Button
-                                      variant="outline"
-                                      size="sm"
-                                      className="h-7 gap-1 text-xs"
-                                      onClick={() => void handleConfirmManual(p.id)}
-                                    >
-                                      <CheckCircle2 className="size-3.5 text-emerald-600" />
-                                      Confirmar
-                                    </Button>
+                                    <ProfizaConfirmationDialog
+                                      trigger={
+                                        <Button
+                                          variant="outline"
+                                          size="sm"
+                                          className="h-7 gap-1 text-xs"
+                                        >
+                                          <CheckCircle2 className="size-3.5 text-emerald-600" />
+                                          Confirmar
+                                        </Button>
+                                      }
+                                      title="Confirmar pagamento manual"
+                                      description={`Confirmar o recebimento de ${formatBRL(p.amountCents)} referente ao pedido ${p.orderCode}?`}
+                                      confirmLabel="Confirmar recebimento"
+                                      onConfirm={() => handleConfirmManual(p.id)}
+                                    />
                                   )}
                                 {(p.status === "APPROVED" ||
                                   p.status === "PARTIALLY_REFUNDED") &&
@@ -466,6 +576,7 @@ export default function PaymentsPage() {
             </Card>
           )}
         </main>
+        </RequirePermission>
 
         {/* New Charge Dialog */}
         <Dialog open={chargeOpen} onOpenChange={setChargeOpen}>
@@ -524,7 +635,9 @@ export default function PaymentsPage() {
                     onValueChange={(v) => setChargeProvider(v ?? "MANUAL")}
                   >
                     <SelectTrigger className="w-full">
-                      <SelectValue>{chargeProvider}</SelectValue>
+                      <SelectValue>
+                        {PROVIDER_LABELS[chargeProvider] || chargeProvider}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="MANUAL">Manual / Presencial</SelectItem>
@@ -534,6 +647,20 @@ export default function PaymentsPage() {
                   </Select>
                 </div>
               </div>
+              {chargeProvider !== "MANUAL" && (
+                <div>
+                  <label htmlFor="payer-email" className="mb-1 block text-xs font-medium">
+                    E-mail do pagador (opcional)
+                  </label>
+                  <Input
+                    id="payer-email"
+                    type="email"
+                    value={payerEmail}
+                    onChange={(e) => setPayerEmail(e.target.value)}
+                    placeholder="cliente@email.com"
+                  />
+                </div>
+              )}
               <DialogFooter>
                 <Button
                   type="button"
@@ -542,7 +669,7 @@ export default function PaymentsPage() {
                 >
                   Cancelar
                 </Button>
-                <Button type="submit" disabled={saving}>
+                <Button type="submit" disabled={saving || !selectedOrderId}>
                   {saving && <Loader2 className="mr-1.5 size-4 animate-spin" />}
                   Gerar cobrança
                 </Button>

@@ -6,6 +6,7 @@ import {
   updateTenantSettings,
 } from "@/lib/services/admin.service"
 import { handleApiError } from "@/lib/errors"
+import { mediaUrlSchema } from "@/lib/utils/media-validation"
 
 export async function GET(req: NextRequest) {
   try {
@@ -23,7 +24,7 @@ const patchSchema = z.object({
   phone: z.string().max(30).nullable().optional(),
   documentCnpj: z.string().max(30).nullable().optional(),
   brandColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
-  logoUrl: z.string().max(500).nullable().optional(),
+  logoUrl: mediaUrlSchema,
   settings: z.record(z.string(), z.unknown()).optional(),
 })
 

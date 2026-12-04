@@ -10,8 +10,14 @@ import {
 } from "@prisma/client"
 import { prisma, centsToDecimal, decimalToCents } from "../prisma"
 import { generateReferenceCode, sha256 } from "../security/crypto"
+import { getAppUrl } from "../env"
 import { normalizePhone, sanitizeText, slugify } from "../utils/format"
-import { ConflictError, NotFoundError, ValidationError } from "../errors"
+import {
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+  ValidationError,
+} from "../errors"
 import type { ActorContext } from "../auth/session"
 import { createOrderInTransaction, serializeOrder } from "./orders.service"
 import { createNotification, recordAuditLog } from "./audit.service"
@@ -27,13 +33,51 @@ function getHandoffTtlMs(): number {
   return (Number.isFinite(mins) && mins > 0 ? mins : 15) * 60 * 1000
 }
 
+const EDITABLE_CART_STATUSES = new Set<CartStatus>([
+  CartStatus.ACTIVE,
+  CartStatus.READY,
+  CartStatus.EDIT_REQUESTED,
+  CartStatus.AWAITING_WHATSAPP,
+])
+
+function assertCartSession(
+  cart: { sessionId: string },
+  sessionId: string | null | undefined,
+  requireSession = false
+): void {
+  if (requireSession && !sessionId) {
+    throw new ForbiddenError("Sessão da sacola obrigatória.")
+  }
+  if (sessionId && cart.sessionId !== sessionId) {
+    throw new NotFoundError("Sacola não encontrada para esta sessão.")
+  }
+}
+
+function assertCartEditable(cart: { status: CartStatus; expiresAt: Date }): void {
+  if (cart.expiresAt <= new Date()) {
+    throw new ValidationError("Sua sacola expirou. Monte uma nova sacola no cardápio.")
+  }
+  if (!EDITABLE_CART_STATUSES.has(cart.status)) {
+    throw new ValidationError("Esta sacola não pode mais ser editada.")
+  }
+}
+
 // =============================================================================
 // ADMIN: E-CARDÁPIO MANAGEMENT & ANALYTICS FUNNEL
 // =============================================================================
 
-export async function getMenuManagementDashboard(tenantId: string) {
-  const store = await prisma.store.findFirst({
+export async function getMenuManagementDashboard(tenantId: string, storeId?: string) {
+  const stores = await prisma.store.findMany({
     where: { tenantId, deletedAt: null },
+    orderBy: { createdAt: "asc" },
+    select: { id: true, name: true, slug: true },
+  })
+  const store = await prisma.store.findFirst({
+    where: {
+      tenantId,
+      deletedAt: null,
+      ...(storeId ? { id: storeId } : {}),
+    },
     orderBy: { createdAt: "asc" },
   })
   if (!store) throw new NotFoundError("Nenhuma loja cadastrada para este ambiente.")
@@ -78,10 +122,11 @@ export async function getMenuManagementDashboard(tenantId: string) {
     prisma.menuEvent.count({ where: { tenantId, eventType: "menu_viewed" } }),
   ])
 
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000"
-  const publicUrl = `${appUrl.replace(/\/$/, "")}/menu/${settings.slug}`
+  const appUrl = getAppUrl()
+  const publicUrl = `${appUrl}/menu/${settings.slug}`
 
   return {
+    stores,
     settings: {
       id: settings.id,
       storeId: settings.storeId,
@@ -123,6 +168,7 @@ export async function getMenuManagementDashboard(tenantId: string) {
 export async function updateMenuSettings(
   actor: ActorContext,
   input: {
+    storeId?: string
     slug?: string
     title?: string
     description?: string | null
@@ -137,7 +183,11 @@ export async function updateMenuSettings(
   }
 ) {
   const store = await prisma.store.findFirst({
-    where: { tenantId: actor.tenantId, deletedAt: null },
+    where: {
+      tenantId: actor.tenantId,
+      deletedAt: null,
+      ...(input.storeId ? { id: input.storeId } : {}),
+    },
     orderBy: { createdAt: "asc" },
   })
   if (!store) throw new NotFoundError("Loja não encontrada.")
@@ -228,7 +278,12 @@ export async function updateMenuSettings(
 
 export async function getPublicMenuBySlug(
   slug: string,
-  options?: { allowPreview?: boolean; sessionId?: string }
+  options?: {
+    allowPreview?: boolean
+    previewActorTenantId?: string | null
+    previewIsSuperAdmin?: boolean
+    sessionId?: string
+  }
 ) {
   const settings = await prisma.menuSettings.findUnique({
     where: { slug: slug.trim().toLowerCase() },
@@ -238,12 +293,23 @@ export async function getPublicMenuBySlug(
     },
   })
 
-  if (!settings || settings.tenant.status === "SUSPENDED") {
+  if (
+    !settings ||
+    settings.tenant.status === "SUSPENDED" ||
+    settings.tenant.status === "CANCELLED"
+  ) {
     throw new NotFoundError("Cardápio não encontrado.")
   }
 
+  const canPreview = Boolean(
+    options?.allowPreview &&
+      (options.previewIsSuperAdmin ||
+        (options.previewActorTenantId &&
+          options.previewActorTenantId === settings.tenantId))
+  )
+
   const isPublished = settings.publicationStatus === MenuPublicationStatus.PUBLISHED
-  if (!isPublished && !options?.allowPreview) {
+  if (!isPublished && !canPreview) {
     return {
       available: false,
       publicationStatus: settings.publicationStatus,
@@ -260,13 +326,14 @@ export async function getPublicMenuBySlug(
     }
   }
 
+  const storeScope = { OR: [{ storeId: null }, { storeId: settings.storeId }] }
   const [categories, products, combos] = await Promise.all([
     prisma.category.findMany({
-      where: { tenantId: settings.tenantId, deletedAt: null, active: true },
+      where: { tenantId: settings.tenantId, deletedAt: null, active: true, ...storeScope },
       orderBy: [{ displayOrder: "asc" }, { name: "asc" }],
     }),
     prisma.product.findMany({
-      where: { tenantId: settings.tenantId, deletedAt: null, active: true },
+      where: { tenantId: settings.tenantId, deletedAt: null, active: true, ...storeScope },
       orderBy: [{ featured: "desc" }, { displayOrder: "asc" }, { name: "asc" }],
       include: {
         variants: { where: { active: true }, orderBy: { displayOrder: "asc" } },
@@ -283,7 +350,7 @@ export async function getPublicMenuBySlug(
       },
     }),
     prisma.combo.findMany({
-      where: { tenantId: settings.tenantId, active: true, available: true },
+      where: { tenantId: settings.tenantId, active: true, available: true, ...storeScope },
       orderBy: { displayOrder: "asc" },
       include: {
         items: { include: { product: { select: { id: true, name: true, emoji: true } } } },
@@ -292,7 +359,7 @@ export async function getPublicMenuBySlug(
   ])
 
   // Record real menu_viewed analytics event
-  if (!options?.allowPreview) {
+  if (!canPreview) {
     void prisma.menuEvent
       .create({
         data: {
@@ -537,12 +604,14 @@ export async function createOrGetPublicCart(input: {
   return recalculateAndSerializeCart(cart.id)
 }
 
-export async function getPublicCart(cartId: string, sessionId?: string | null) {
+export async function getPublicCart(
+  cartId: string,
+  sessionId?: string | null,
+  options?: { requireSession?: boolean }
+) {
   const cart = await prisma.cart.findUnique({ where: { id: cartId } })
   if (!cart) throw new NotFoundError("Sacola não encontrada.")
-  if (sessionId && cart.sessionId !== sessionId) {
-    throw new NotFoundError("Sacola não encontrada para esta sessão.")
-  }
+  assertCartSession(cart, sessionId, options?.requireSession)
   if (cart.expiresAt <= new Date() && cart.status !== CartStatus.CONFIRMED) {
     await prisma.cart.update({
       where: { id: cart.id },
@@ -561,24 +630,17 @@ export async function addItemToCart(
     quantity: number
     modifierSelections?: Array<{ modifierId: string; quantity?: number }>
     observations?: string | null
-  }
+  },
+  options?: { requireSession?: boolean }
 ) {
   const cart = await prisma.cart.findUnique({ where: { id: cartId } })
   if (!cart) throw new NotFoundError("Sacola não encontrada.")
-  if (input.sessionId && cart.sessionId !== input.sessionId) {
-    throw new ValidationError("Sessão da sacola inválida.")
-  }
+  assertCartSession(cart, input.sessionId, options?.requireSession)
   if (cart.expiresAt <= new Date()) {
     await prisma.cart.update({ where: { id: cart.id }, data: { status: CartStatus.EXPIRED } })
     throw new ValidationError("Sua sacola expirou. Monte uma nova sacola no cardápio.")
   }
-  if (
-    cart.status === CartStatus.CONFIRMED ||
-    cart.status === CartStatus.CANCELLED ||
-    cart.status === CartStatus.EXPIRED
-  ) {
-    throw new ValidationError("Esta sacola não pode mais ser editada.")
-  }
+  assertCartEditable(cart)
   if (!Number.isInteger(input.quantity) || input.quantity <= 0 || input.quantity > 50) {
     throw new ValidationError("Quantidade inválida (1 a 50).")
   }
@@ -649,12 +711,26 @@ export async function addItemToCart(
     quantity: number
   }> = []
 
+  // Deduplicate repeated modifierIds so maxQuantity cannot be bypassed
+  const mergedSelections = new Map<string, number>()
   for (const sel of selections) {
-    const mod = allowedModifierMap.get(sel.modifierId)
+    mergedSelections.set(
+      sel.modifierId,
+      (mergedSelections.get(sel.modifierId) ?? 0) + (sel.quantity ?? 1)
+    )
+  }
+
+  for (const [modifierId, rawQty] of mergedSelections.entries()) {
+    const mod = allowedModifierMap.get(modifierId)
     if (!mod) {
       throw new ValidationError("Adicional inválido para este produto.")
     }
-    const qty = Math.max(1, Math.min(mod.maxQty, sel.quantity ?? 1))
+    if (rawQty > mod.maxQty) {
+      throw new ValidationError(
+        `Quantidade máxima de "${mod.name}" é ${mod.maxQty}.`
+      )
+    }
+    const qty = Math.max(1, Math.min(mod.maxQty, rawQty))
     groupSelectionCounts.set(
       mod.groupId,
       (groupSelectionCounts.get(mod.groupId) ?? 0) + qty
@@ -728,8 +804,14 @@ export async function addItemToCart(
 export async function updateCartItem(
   cartId: string,
   itemId: string,
-  input: { quantity?: number; observations?: string | null }
+  input: { quantity?: number; observations?: string | null },
+  options?: { sessionId?: string | null; requireSession?: boolean }
 ) {
+  const cart = await prisma.cart.findUnique({ where: { id: cartId } })
+  if (!cart) throw new NotFoundError("Sacola não encontrada.")
+  assertCartSession(cart, options?.sessionId, options?.requireSession)
+  assertCartEditable(cart)
+
   const item = await prisma.cartItem.findFirst({
     where: { id: itemId, cartId },
   })
@@ -759,7 +841,16 @@ export async function updateCartItem(
   return recalculateAndSerializeCart(cartId)
 }
 
-export async function removeCartItem(cartId: string, itemId: string) {
+export async function removeCartItem(
+  cartId: string,
+  itemId: string,
+  options?: { sessionId?: string | null; requireSession?: boolean }
+) {
+  const cart = await prisma.cart.findUnique({ where: { id: cartId } })
+  if (!cart) throw new NotFoundError("Sacola não encontrada.")
+  assertCartSession(cart, options?.sessionId, options?.requireSession)
+  assertCartEditable(cart)
+
   const item = await prisma.cartItem.findFirst({
     where: { id: itemId, cartId },
   })
@@ -771,15 +862,19 @@ export async function removeCartItem(cartId: string, itemId: string) {
 export async function updateCartCheckoutDetails(
   cartId: string,
   input: {
+    sessionId?: string
     fulfillmentType?: FulfillmentType
     deliveryAddress?: Record<string, unknown> | null
     customerName?: string | null
     customerPhone?: string | null
     paymentMethod?: PaymentMethod
-  }
+  },
+  options?: { requireSession?: boolean }
 ) {
   const cart = await prisma.cart.findUnique({ where: { id: cartId } })
   if (!cart) throw new NotFoundError("Sacola não encontrada.")
+  assertCartSession(cart, input.sessionId, options?.requireSession)
+  assertCartEditable(cart)
 
   await prisma.cart.update({
     where: { id: cart.id },
@@ -808,7 +903,10 @@ export async function updateCartCheckoutDetails(
  * Revalidates EVERY item in cart against live PostgreSQL catalog.
  * Detects price drifts and unavailable items (PRD Sections 9.3, 9.4, 15.8).
  */
-export async function validateCartOnServer(cartId: string) {
+export async function validateCartOnServer(
+  cartId: string,
+  options?: { sessionId?: string | null; requireSession?: boolean }
+) {
   const cart = await prisma.cart.findUnique({
     where: { id: cartId },
     include: {
@@ -817,6 +915,7 @@ export async function validateCartOnServer(cartId: string) {
     },
   })
   if (!cart) throw new NotFoundError("Sacola não encontrada.")
+  assertCartSession(cart, options?.sessionId, options?.requireSession)
 
   if (cart.expiresAt <= new Date()) {
     await prisma.cart.update({ where: { id: cart.id }, data: { status: CartStatus.EXPIRED } })
@@ -825,6 +924,7 @@ export async function validateCartOnServer(cartId: string) {
       expired: true,
       unavailableItems: [],
       priceChanges: [],
+      minOrderShortfallCents: 0,
       cart: await recalculateAndSerializeCart(cart.id),
     }
   }
@@ -832,6 +932,25 @@ export async function validateCartOnServer(cartId: string) {
   if (cart.items.length === 0) {
     throw new ValidationError("Sua sacola está vazia.")
   }
+
+  // Batch fetch products & modifiers (eliminates N+1 queries)
+  const productIds = Array.from(new Set(cart.items.map((i) => i.productId)))
+  const modifierIds = Array.from(
+    new Set(cart.items.flatMap((i) => i.modifiers.map((m) => m.modifierId)))
+  )
+  const [liveProducts, liveModifiers] = await Promise.all([
+    prisma.product.findMany({
+      where: { id: { in: productIds }, tenantId: cart.tenantId, deletedAt: null },
+      include: { variants: true },
+    }),
+    modifierIds.length > 0
+      ? prisma.modifier.findMany({
+          where: { id: { in: modifierIds } },
+        })
+      : Promise.resolve([]),
+  ])
+  const productMap = new Map(liveProducts.map((p) => [p.id, p]))
+  const modifierMap = new Map(liveModifiers.map((m) => [m.id, m]))
 
   const unavailableItems: Array<{ itemId: string; productName: string; reason: string }> = []
   const priceChanges: Array<{
@@ -842,10 +961,7 @@ export async function validateCartOnServer(cartId: string) {
   }> = []
 
   for (const item of cart.items) {
-    const product = await prisma.product.findFirst({
-      where: { id: item.productId, tenantId: cart.tenantId, deletedAt: null },
-      include: { variants: true },
-    })
+    const product = productMap.get(item.productId)
     if (!product || !product.active || !product.available) {
       unavailableItems.push({
         itemId: item.id,
@@ -863,38 +979,76 @@ export async function validateCartOnServer(cartId: string) {
       continue
     }
 
+    let variantDeltaCents = 0
+    if (item.variantId) {
+      const variant = product.variants.find((v) => v.id === item.variantId && v.active)
+      if (!variant) {
+        unavailableItems.push({
+          itemId: item.id,
+          productName: product.name,
+          reason: `Opção "${item.variantNameSnapshot || "selecionada"}" não está mais disponível`,
+        })
+        continue
+      }
+      variantDeltaCents = decimalToCents(variant.priceDelta)
+    }
+
+    let liveModsTotalCents = 0
+    let missingModifier: string | null = null
+    for (const cm of item.modifiers) {
+      const liveMod = modifierMap.get(cm.modifierId)
+      if (!liveMod || !liveMod.active) {
+        missingModifier = cm.modifierNameSnapshot
+        break
+      }
+      liveModsTotalCents += decimalToCents(liveMod.priceDelta) * cm.quantity
+    }
+    if (missingModifier) {
+      unavailableItems.push({
+        itemId: item.id,
+        productName: product.name,
+        reason: `Adicional "${missingModifier}" indisponível`,
+      })
+      continue
+    }
+
     const liveBase = product.promoPrice
       ? decimalToCents(product.promoPrice)
       : decimalToCents(product.price)
-    const variant = item.variantId
-      ? product.variants.find((v) => v.id === item.variantId && v.active)
-      : null
-    const liveUnit = liveBase + (variant ? decimalToCents(variant.priceDelta) : 0)
+    const liveUnit = liveBase + variantDeltaCents
     const snapshotUnit = decimalToCents(item.unitPrice)
+    const snapshotModsTotal = decimalToCents(item.modifiersTotal)
 
-    if (liveUnit !== snapshotUnit) {
+    if (liveUnit !== snapshotUnit || liveModsTotalCents !== snapshotModsTotal) {
       priceChanges.push({
         itemId: item.id,
         productName: product.name,
-        previousUnitCents: snapshotUnit,
-        currentUnitCents: liveUnit,
+        previousUnitCents: snapshotUnit + snapshotModsTotal,
+        currentUnitCents: liveUnit + liveModsTotalCents,
       })
-      const modsTotal = decimalToCents(item.modifiersTotal)
       await prisma.cartItem.update({
         where: { id: item.id },
         data: {
           unitPrice: centsToDecimal(liveUnit),
-          totalPrice: centsToDecimal((liveUnit + modsTotal) * item.quantity),
+          modifiersTotal: centsToDecimal(liveModsTotalCents),
+          totalPrice: centsToDecimal((liveUnit + liveModsTotalCents) * item.quantity),
         },
       })
     }
   }
 
   const serialized = await recalculateAndSerializeCart(cart.id)
+  const minOrderCents = decimalToCents(cart.store.minOrderAmount)
+  const minOrderShortfallCents =
+    minOrderCents > 0 && serialized.subtotalCents < minOrderCents
+      ? minOrderCents - serialized.subtotalCents
+      : 0
+
   return {
-    valid: unavailableItems.length === 0,
+    valid: unavailableItems.length === 0 && minOrderShortfallCents === 0,
     expired: false,
     needsReconfirmation: priceChanges.length > 0,
+    minOrderShortfallCents,
     unavailableItems,
     priceChanges,
     cart: serialized,
@@ -905,10 +1059,20 @@ export async function validateCartOnServer(cartId: string) {
  * Generates cryptographically secure handoff reference (`PF-XXXXXX`) and
  * prepares WhatsApp deep link WITHOUT creating an official order yet!
  */
-export async function createCartHandoff(cartId: string) {
-  const validation = await validateCartOnServer(cartId)
+export async function createCartHandoff(
+  cartId: string,
+  options?: { sessionId?: string | null; requireSession?: boolean }
+) {
+  const validation = await validateCartOnServer(cartId, options)
   if (validation.expired) {
     throw new ValidationError("Sua sacola expirou. Monte uma nova sacola.")
+  }
+  if (validation.minOrderShortfallCents > 0) {
+    throw new ValidationError(
+      `Pedido mínimo não atingido. Faltam R$ ${(validation.minOrderShortfallCents / 100)
+        .toFixed(2)
+        .replace(".", ",")}.`
+    )
   }
   if (!validation.valid) {
     throw new ValidationError(
@@ -924,6 +1088,14 @@ export async function createCartHandoff(cartId: string) {
     include: { store: { include: { menuSettings: true } } },
   })
   if (!cart) throw new NotFoundError("Sacola não encontrada.")
+  assertCartSession(cart, options?.sessionId, options?.requireSession)
+
+  if (cart.fulfillmentType === FulfillmentType.DELIVERY && !cart.store.deliveryEnabled) {
+    throw new ValidationError("Entrega não está habilitada neste estabelecimento.")
+  }
+  if (cart.fulfillmentType === FulfillmentType.PICKUP && !cart.store.pickupEnabled) {
+    throw new ValidationError("Retirada no balcão não está habilitada neste estabelecimento.")
+  }
 
   const destPhone = normalizePhone(
     cart.store.menuSettings?.whatsappPhone || cart.store.whatsappNumber || ""
@@ -934,43 +1106,68 @@ export async function createCartHandoff(cartId: string) {
     )
   }
 
-  const referenceCode = generateReferenceCode("PF")
-  const tokenHash = sha256(referenceCode)
   const handoffExpiresAt = new Date(Date.now() + getHandoffTtlMs())
+  let referenceCode = generateReferenceCode("PF")
 
-  await prisma.$transaction(async (tx) => {
-    await tx.cart.update({
-      where: { id: cart.id },
-      data: {
-        referenceCode,
-        status: CartStatus.AWAITING_WHATSAPP,
-      },
-    })
+  // Retry up to 3 times on rare referenceCode unique collision
+  for (let attempt = 0; attempt < 3; attempt++) {
+    referenceCode = generateReferenceCode("PF")
+    const tokenHash = sha256(referenceCode)
+    try {
+      await prisma.$transaction(async (tx) => {
+        // Expire any previous pending handoffs for this cart
+        await tx.cartHandoff.updateMany({
+          where: {
+            cartId: cart.id,
+            status: { in: [HandoffStatus.CREATED, HandoffStatus.RECEIVED] },
+          },
+          data: { status: HandoffStatus.EXPIRED },
+        })
 
-    await tx.cartHandoff.create({
-      data: {
-        cartId: cart.id,
-        tenantId: cart.tenantId,
-        tokenHash,
-        referenceCode,
-        whatsappConversationId: cart.conversationId,
-        destinationPhone: destPhone,
-        status: HandoffStatus.CREATED,
-        expiresAt: handoffExpiresAt,
-      },
-    })
+        await tx.cart.update({
+          where: { id: cart.id },
+          data: {
+            referenceCode,
+            status: CartStatus.AWAITING_WHATSAPP,
+          },
+        })
 
-    await tx.menuEvent.create({
-      data: {
-        tenantId: cart.tenantId,
-        menuSlug: cart.store.menuSettings?.slug || cart.store.slug,
-        cartId: cart.id,
-        eventType: "handoff_created",
-        sessionId: cart.sessionId,
-        metadataJson: { referenceCode },
-      },
-    })
-  })
+        await tx.cartHandoff.create({
+          data: {
+            cartId: cart.id,
+            tenantId: cart.tenantId,
+            tokenHash,
+            referenceCode,
+            whatsappConversationId: cart.conversationId,
+            destinationPhone: destPhone,
+            status: HandoffStatus.CREATED,
+            expiresAt: handoffExpiresAt,
+          },
+        })
+
+        await tx.menuEvent.create({
+          data: {
+            tenantId: cart.tenantId,
+            menuSlug: cart.store.menuSettings?.slug || cart.store.slug,
+            cartId: cart.id,
+            eventType: "handoff_created",
+            sessionId: cart.sessionId,
+            metadataJson: { referenceCode },
+          },
+        })
+      })
+      break
+    } catch (err) {
+      if (
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === "P2002" &&
+        attempt < 2
+      ) {
+        continue
+      }
+      throw err
+    }
+  }
 
   // PRD 8.2: Never include prices or PII inside the WhatsApp URL!
   const prefilledMessage = `Olá! Quero finalizar meu pedido pelo Profiza. Referência: ${referenceCode}.`
@@ -996,6 +1193,7 @@ export async function createCartHandoff(cartId: string) {
 export async function confirmCartToOrder(
   cartId: string,
   params: {
+    expectedTenantId?: string
     senderPhone?: string | null
     conversationId?: string | null
     customerName?: string | null
@@ -1013,6 +1211,9 @@ export async function confirmCartToOrder(
     },
   })
   if (!cart) throw new NotFoundError("Sacola não encontrada.")
+  if (params.expectedTenantId && cart.tenantId !== params.expectedTenantId) {
+    throw new ForbiddenError("Sacola não pertence ao ambiente atual.")
+  }
 
   // Idempotency: if already confirmed, return existing official order without duplicating!
   if (cart.status === CartStatus.CONFIRMED && cart.orderId) {
@@ -1067,8 +1268,8 @@ export async function confirmCartToOrder(
           fulfillmentType: cart.fulfillmentType,
           deliveryAddress: (cart.deliveryAddressJson as Record<string, unknown> | null) ?? null,
           paymentMethod: cart.paymentMethod,
-          deliveryFeeCents: decimalToCents(cart.fees),
-          discountCents: decimalToCents(cart.discount),
+          deliveryFeeCents: validation.cart.feesCents,
+          discountCents: validation.cart.discountCents,
           idempotencyKey: idemKey,
           initialStatus: OrderStatus.CONFIRMED,
           items: cart.items.map((item) => ({

@@ -1,7 +1,13 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { z } from "zod"
-import { getCurrentActor } from "@/lib/auth/session"
+import {
+  assertPermission,
+  getCurrentActor,
+  validateOriginForMutation,
+} from "@/lib/auth/session"
 import { confirmCartToOrder } from "@/lib/services/menu.service"
+import { timingSafeStringEqual } from "@/lib/security/crypto"
+import { isPlaceholderSecret } from "@/lib/env"
 import { AuthError, handleApiError } from "@/lib/errors"
 
 const schema = z.object({
@@ -13,8 +19,8 @@ const schema = z.object({
 
 /**
  * Internal-only cart confirmation endpoint (PRD 15.11).
- * Inaccessible to anonymous public callers; requires either a valid
- * `x-internal-secret` header OR an authenticated operator session.
+ * Requires either a valid constant-time `x-internal-secret` header OR
+ * an authenticated operator session with `orders:create` inside the cart's tenant.
  */
 export async function POST(
   req: NextRequest,
@@ -23,17 +29,27 @@ export async function POST(
   try {
     const internalSecret = process.env.INTERNAL_API_SECRET
     const providedSecret = req.headers.get("x-internal-secret")
-    const hasValidSecret = Boolean(internalSecret && providedSecret === internalSecret)
+    const hasValidSecret = Boolean(
+      internalSecret &&
+        !isPlaceholderSecret(internalSecret) &&
+        timingSafeStringEqual(providedSecret, internalSecret)
+    )
 
-    const actor = hasValidSecret ? null : await getCurrentActor(req)
-    if (!hasValidSecret && !actor) {
-      throw new AuthError("Acesso interno não autorizado.")
+    let actor = null
+    if (!hasValidSecret) {
+      validateOriginForMutation(req)
+      actor = await getCurrentActor(req)
+      if (!actor) {
+        throw new AuthError("Acesso interno não autorizado.")
+      }
+      assertPermission(actor, "orders:create")
     }
 
     const { cartId } = await context.params
     const body = schema.parse(await req.json().catch(() => ({})))
     const result = await confirmCartToOrder(cartId, {
       ...body,
+      expectedTenantId: actor && !actor.isSuperAdmin ? actor.tenantId : undefined,
       actorUserId: actor?.userId ?? null,
       actorName: actor?.name ?? "Chatbot WhatsApp",
     })

@@ -7,6 +7,8 @@ import {
   Download,
   MapPin,
   MessageCircle,
+  Pencil,
+  Plus,
   ShieldAlert,
   ShoppingBag,
 } from "lucide-react"
@@ -14,6 +16,7 @@ import Link from "next/link"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import {
   Sheet,
   SheetContent,
@@ -72,10 +75,31 @@ export interface CustomerDetailData {
   createdAt: string
 }
 
+const SEGMENT_LABELS: Record<string, string> = {
+  VIP: "VIP",
+  RECURRING: "Recorrente",
+  ACTIVE: "Ativo",
+  NEW: "Novo",
+  INACTIVE: "Inativo",
+}
+
 interface ProfizaCustomerDetailsProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   customer: CustomerDetailData | null
+  onEdit?: (customer: CustomerDetailData) => void
+  onAddAddress?: (
+    customer: CustomerDetailData,
+    address: {
+      label: string
+      street: string
+      number: string
+      complement?: string
+      neighborhood: string
+      city: string
+      state: string
+    }
+  ) => Promise<void>
   onToggleBlock?: (customer: CustomerDetailData) => Promise<void>
   onExportLgpd?: (customer: CustomerDetailData) => Promise<void>
   onAnonymizeLgpd?: (customer: CustomerDetailData) => Promise<void>
@@ -85,10 +109,42 @@ export function ProfizaCustomerDetails({
   open,
   onOpenChange,
   customer,
+  onEdit,
+  onAddAddress,
   onToggleBlock,
   onExportLgpd,
   onAnonymizeLgpd,
 }: ProfizaCustomerDetailsProps) {
+  const [addingAddr, setAddingAddr] = React.useState(false)
+  const [savingAddr, setSavingAddr] = React.useState(false)
+  const [addrLabel, setAddrLabel] = React.useState("Principal")
+  const [addrStreet, setAddrStreet] = React.useState("")
+  const [addrNumber, setAddrNumber] = React.useState("")
+  const [addrNeighborhood, setAddrNeighborhood] = React.useState("")
+  const [addrCity, setAddrCity] = React.useState("São Paulo")
+  const [addrState, setAddrState] = React.useState("SP")
+
+  const handleSaveAddr = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!customer || !onAddAddress) return
+    setSavingAddr(true)
+    try {
+      await onAddAddress(customer, {
+        label: addrLabel.trim() || "Endereço",
+        street: addrStreet.trim(),
+        number: addrNumber.trim(),
+        neighborhood: addrNeighborhood.trim(),
+        city: addrCity.trim(),
+        state: addrState.trim().toUpperCase(),
+      })
+      setAddingAddr(false)
+      setAddrStreet("")
+      setAddrNumber("")
+      setAddrNeighborhood("")
+    } finally {
+      setSavingAddr(false)
+    }
+  }
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent className="w-full overflow-y-auto sm:max-w-lg">
@@ -106,11 +162,25 @@ export function ProfizaCustomerDetails({
                   <SheetDescription className="truncate">
                     {customer.phone}
                     {customer.email ? ` · ${customer.email}` : ""}
+                    {customer.maskedCpf ? ` · CPF ${customer.maskedCpf}` : ""}
                   </SheetDescription>
                 </div>
+                {onEdit && !customer.anonymizedAt && (
+                  <Button
+                    variant="outline"
+                    size="icon"
+                    className="size-8 shrink-0"
+                    aria-label="Editar cliente"
+                    onClick={() => onEdit(customer)}
+                  >
+                    <Pencil className="size-3.5" />
+                  </Button>
+                )}
               </div>
               <div className="mt-2 flex flex-wrap gap-1.5">
-                <Badge variant="secondary">{customer.segment}</Badge>
+                <Badge variant="secondary">
+                  {SEGMENT_LABELS[customer.segment] || customer.segment}
+                </Badge>
                 {customer.isRecurring && (
                   <Badge variant="outline" className="border-emerald-200 bg-emerald-50 text-emerald-700">
                     Cliente recorrente
@@ -155,10 +225,77 @@ export function ProfizaCustomerDetails({
               )}
 
               <div>
-                <p className="mb-2 flex items-center gap-1.5 text-xs font-semibold">
-                  <MapPin className="size-3.5 text-primary" />
-                  Endereços ({customer.addresses.length})
-                </p>
+                <div className="mb-2 flex items-center justify-between">
+                  <p className="flex items-center gap-1.5 text-xs font-semibold">
+                    <MapPin className="size-3.5 text-primary" />
+                    Endereços ({customer.addresses.length})
+                  </p>
+                  {onAddAddress && !customer.anonymizedAt && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 gap-1 px-2 text-xs"
+                      onClick={() => setAddingAddr((v) => !v)}
+                    >
+                      <Plus className="size-3" />
+                      {addingAddr ? "Cancelar" : "Adicionar"}
+                    </Button>
+                  )}
+                </div>
+                {addingAddr && onAddAddress && (
+                  <form
+                    onSubmit={handleSaveAddr}
+                    className="mb-3 space-y-2 rounded-[8px] border bg-muted/30 p-2.5"
+                  >
+                    <div className="grid grid-cols-3 gap-2">
+                      <Input
+                        value={addrLabel}
+                        onChange={(e) => setAddrLabel(e.target.value)}
+                        placeholder="Rótulo (Casa, Trabalho)"
+                        className="col-span-3 h-8 text-xs"
+                      />
+                      <Input
+                        required
+                        value={addrStreet}
+                        onChange={(e) => setAddrStreet(e.target.value)}
+                        placeholder="Rua *"
+                        className="col-span-2 h-8 text-xs"
+                      />
+                      <Input
+                        required
+                        value={addrNumber}
+                        onChange={(e) => setAddrNumber(e.target.value)}
+                        placeholder="Nº *"
+                        className="h-8 text-xs"
+                      />
+                      <Input
+                        required
+                        value={addrNeighborhood}
+                        onChange={(e) => setAddrNeighborhood(e.target.value)}
+                        placeholder="Bairro *"
+                        className="h-8 text-xs"
+                      />
+                      <Input
+                        required
+                        value={addrCity}
+                        onChange={(e) => setAddrCity(e.target.value)}
+                        placeholder="Cidade *"
+                        className="h-8 text-xs"
+                      />
+                      <Input
+                        required
+                        maxLength={2}
+                        value={addrState}
+                        onChange={(e) => setAddrState(e.target.value)}
+                        placeholder="UF *"
+                        className="h-8 text-xs"
+                      />
+                    </div>
+                    <Button type="submit" size="sm" className="h-7 text-xs" disabled={savingAddr}>
+                      {savingAddr ? "Salvando..." : "Salvar endereço"}
+                    </Button>
+                  </form>
+                )}
                 {customer.addresses.length === 0 ? (
                   <p className="text-xs text-muted-foreground">Nenhum endereço cadastrado.</p>
                 ) : (
@@ -217,7 +354,11 @@ export function ProfizaCustomerDetails({
                   variant="outline"
                   size="sm"
                   className="gap-1.5 text-xs"
-                  render={<Link href="/whatsapp" />}
+                  render={
+                    <Link
+                      href={`/whatsapp?phone=${encodeURIComponent(customer.phone)}`}
+                    />
+                  }
                 >
                   <MessageCircle className="size-3.5" />
                   Abrir WhatsApp

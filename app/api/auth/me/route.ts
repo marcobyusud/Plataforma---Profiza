@@ -1,6 +1,10 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { z } from "zod"
-import { requireAuth, validateOriginForMutation } from "@/lib/auth/session"
+import {
+  getDefaultHomeRoute,
+  requireAuth,
+  validateOriginForMutation,
+} from "@/lib/auth/session"
 import { switchActiveTenant } from "@/lib/services/auth.service"
 import { prisma } from "@/lib/prisma"
 import { handleApiError } from "@/lib/errors"
@@ -14,13 +18,17 @@ export async function GET(req: NextRequest) {
       await Promise.all([
         actor.isSuperAdmin
           ? prisma.tenant.findMany({
-              where: { status: { not: "SUSPENDED" } },
+              where: { status: { notIn: ["SUSPENDED", "CANCELLED"] } },
               select: { id: true, name: true, slug: true, plan: true },
               orderBy: { name: "asc" },
             })
           : prisma.tenantMember
               .findMany({
-                where: { userId: actor.userId, active: true },
+                where: {
+                  userId: actor.userId,
+                  active: true,
+                  tenant: { status: { notIn: ["SUSPENDED", "CANCELLED"] } },
+                },
                 include: {
                   tenant: { select: { id: true, name: true, slug: true, plan: true } },
                 },
@@ -66,6 +74,7 @@ export async function GET(req: NextRequest) {
         tenantSlug: actor.tenantSlug,
         storeId: actor.storeId,
         permissions: Array.from(actor.permissions),
+        defaultRoute: getDefaultHomeRoute(actor.permissions, actor.isSuperAdmin),
       },
       tenants: memberships,
       badges: {

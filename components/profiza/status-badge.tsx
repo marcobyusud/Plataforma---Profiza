@@ -76,10 +76,10 @@ const statusConfig: Record<
   CONFIGURED: { label: "Configurado", icon: Clock3, className: "border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-900 dark:bg-blue-950/60 dark:text-blue-300" },
   NOT_CONFIGURED: { label: "Não configurado", icon: AlertCircle, className: "border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300" },
   ERROR: { label: "Erro", icon: XCircle, className: "border-red-200 bg-red-50 text-red-700 dark:border-red-900 dark:bg-red-950/60 dark:text-red-300" },
-  PUBLISHED: { label: "Publicado", icon: CheckCircle2, className: "border-emerald-200 bg-emerald-50 text-emerald-700" },
-  DRAFT: { label: "Rascunho", icon: CircleDashed, className: "border-slate-200 bg-slate-100 text-slate-700" },
-  PAUSED: { label: "Pausado", icon: PauseCircle, className: "border-amber-200 bg-amber-50 text-amber-700" },
-  UNAVAILABLE: { label: "Indisponível", icon: XCircle, className: "border-red-200 bg-red-50 text-red-700" },
+  PUBLISHED: { label: "Publicado", icon: CheckCircle2, className: "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-300" },
+  DRAFT: { label: "Rascunho", icon: CircleDashed, className: "border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200" },
+  PAUSED: { label: "Pausado", icon: PauseCircle, className: "border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-300" },
+  UNAVAILABLE: { label: "Indisponível", icon: XCircle, className: "border-red-200 bg-red-50 text-red-700 dark:border-red-900 dark:bg-red-950/60 dark:text-red-300" },
 }
 
 export function ProfizaStatusBadge({
@@ -93,7 +93,7 @@ export function ProfizaStatusBadge({
   const config = statusConfig[key] ?? {
     label: status,
     icon: CircleDashed,
-    className: "border-slate-200 bg-slate-100 text-slate-700",
+    className: "border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200",
   }
   const Icon = config.icon
 

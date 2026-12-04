@@ -3,6 +3,7 @@ import { z } from "zod"
 import { requirePermission, validateOriginForMutation } from "@/lib/auth/session"
 import { createCategory, listCategories } from "@/lib/services/catalog.service"
 import { handleApiError } from "@/lib/errors"
+import { mediaUrlSchema } from "@/lib/utils/media-validation"
 
 export async function GET(req: NextRequest) {
   try {
@@ -17,7 +18,7 @@ export async function GET(req: NextRequest) {
 const schema = z.object({
   name: z.string().min(2).max(100),
   description: z.string().max(500).nullable().optional(),
-  imageUrl: z.string().max(500).nullable().optional(),
+  imageUrl: mediaUrlSchema,
   displayOrder: z.number().int().optional(),
   active: z.boolean().optional(),
 })

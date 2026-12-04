@@ -24,6 +24,7 @@ import {
 import { ProfizaStatusBadge } from "@/components/profiza/status-badge"
 import { ProfizaErrorState } from "@/components/profiza/error-state"
 import { ProfizaLoadingState } from "@/components/profiza/loading-state"
+import { RequirePermission } from "@/components/profiza/require-permission"
 import { printOrderTicket } from "@/components/profiza/print-ticket"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -41,6 +42,8 @@ import { formatTimeBR } from "@/lib/utils/format"
 
 const DELAY_THRESHOLD_MINUTES = 20
 
+let sharedAudioCtx: AudioContext | null = null
+
 function playNewOrderChime() {
   if (typeof window === "undefined") return
   try {
@@ -49,7 +52,13 @@ function playNewOrderChime() {
       (window as unknown as { webkitAudioContext?: typeof AudioContext })
         .webkitAudioContext
     if (!AudioCtx) return
-    const ctx = new AudioCtx()
+    if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
+      sharedAudioCtx = new AudioCtx()
+    }
+    if (sharedAudioCtx.state === "suspended") {
+      void sharedAudioCtx.resume()
+    }
+    const ctx = sharedAudioCtx
     const osc = ctx.createOscillator()
     const gain = ctx.createGain()
     osc.type = "sine"
@@ -64,6 +73,33 @@ function playNewOrderChime() {
   } catch {
     // audio autoplay blocked until interaction
   }
+}
+
+function OrderElapsedBadge({ createdAt }: { createdAt: string }) {
+  const [nowMs, setNowMs] = React.useState(0)
+  React.useEffect(() => {
+    const boot = setTimeout(() => setNowMs(Date.now()), 0)
+    const id = setInterval(() => setNowMs(Date.now()), 1000)
+    return () => {
+      clearTimeout(boot)
+      clearInterval(id)
+    }
+  }, [])
+  const elapsed = formatElapsed(createdAt, nowMs)
+  const isDelayed = elapsed.minutes >= DELAY_THRESHOLD_MINUTES
+  return (
+    <Badge
+      variant="outline"
+      className={
+        isDelayed
+          ? "gap-1 border-red-300 bg-red-50 font-mono text-red-700 dark:border-red-900 dark:bg-red-950/60 dark:text-red-300"
+          : "font-mono"
+      }
+    >
+      {isDelayed && <AlertTriangle className="size-3" />}
+      {elapsed.text}
+    </Badge>
+  )
 }
 
 function formatElapsed(iso: string, nowMs: number): { text: string; minutes: number } {
@@ -86,7 +122,6 @@ export default function KitchenPage() {
   const [soundEnabled, setSoundEnabled] = React.useState(true)
   const [isFullscreen, setIsFullscreen] = React.useState(false)
   const [sortByPriority, setSortByPriority] = React.useState(true)
-  const [nowMs, setNowMs] = React.useState(0)
 
   const loadQueue = React.useCallback(async () => {
     try {
@@ -115,12 +150,11 @@ export default function KitchenPage() {
   }, [loadQueue])
 
   React.useEffect(() => {
-    const boot = setTimeout(() => setNowMs(Date.now()), 0)
-    const id = setInterval(() => setNowMs(Date.now()), 1000)
-    return () => {
-      clearTimeout(boot)
-      clearInterval(id)
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement))
     }
+    document.addEventListener("fullscreenchange", onFsChange)
+    return () => document.removeEventListener("fullscreenchange", onFsChange)
   }, [])
 
   const { connected } = useRealtimeEvents((ev) => {
@@ -291,6 +325,7 @@ export default function KitchenPage() {
           </div>
         </header>
 
+        <RequirePermission permission="kitchen:read">
         <div className="p-4 sm:p-6">
           {error ? (
             <ProfizaErrorState description={error} onRetry={() => void loadQueue()} />
@@ -329,16 +364,11 @@ export default function KitchenPage() {
                             </CardContent>
                           </Card>
                         ) : (
-                          col.orders.map((order) => {
-                            const elapsed = formatElapsed(order.createdAt, nowMs)
-                            const isDelayed = elapsed.minutes >= DELAY_THRESHOLD_MINUTES
-                            return (
-                              <Card
-                                key={order.id}
-                                className={`rounded-[8px] border-t-4 ${col.color} ${
-                                  isDelayed ? "ring-1 ring-red-400" : ""
-                                }`}
-                              >
+                          col.orders.map((order) => (
+                            <Card
+                              key={order.id}
+                              className={`rounded-[8px] border-t-4 ${col.color}`}
+                            >
                                 <CardHeader className="flex-row items-start justify-between gap-2 pb-2">
                                   <div>
                                     <div className="flex items-center gap-2">
@@ -374,21 +404,12 @@ export default function KitchenPage() {
                                   <div className="flex items-center justify-between text-xs">
                                     <span className="inline-flex items-center gap-1 text-muted-foreground">
                                       <Clock3 className="size-3.5" />
-                                      Entrada {formatTimeBR(order.createdAt)}
+                                      Entrada {formatTimeBR(order.createdAt)} ·{" "}
+                                      {order.fulfillmentType === "PICKUP"
+                                        ? "Retirada"
+                                        : "Entrega"}
                                     </span>
-                                    <Badge
-                                      variant="outline"
-                                      className={
-                                        isDelayed
-                                          ? "gap-1 border-red-300 bg-red-50 font-mono text-red-700"
-                                          : "font-mono"
-                                      }
-                                    >
-                                      {isDelayed && (
-                                        <AlertTriangle className="size-3" />
-                                      )}
-                                      {elapsed.text}
-                                    </Badge>
+                                    <OrderElapsedBadge createdAt={order.createdAt} />
                                   </div>
 
                                   <div className="space-y-2 border-y py-2.5">
@@ -410,7 +431,7 @@ export default function KitchenPage() {
                                             </p>
                                           )}
                                         {item.observations && (
-                                          <p className="mt-0.5 rounded bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800">
+                                          <p className="mt-0.5 rounded bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
                                             Obs.: {item.observations}
                                           </p>
                                         )}
@@ -419,29 +440,19 @@ export default function KitchenPage() {
                                   </div>
 
                                   {order.notes && (
-                                    <p className="rounded bg-blue-50 px-2 py-1 text-xs text-blue-800">
+                                    <p className="rounded bg-blue-50 px-2 py-1 text-xs text-blue-800 dark:bg-blue-950/60 dark:text-blue-200">
                                       <strong>Nota:</strong> {order.notes}
                                     </p>
                                   )}
 
                                   {hasPermission("kitchen:operate") && (
                                     <div className="flex gap-2">
-                                      <Button
-                                        size="sm"
-                                        className="h-9 flex-1 gap-1.5"
-                                        onClick={() =>
-                                          void advanceOrder(order, col.nextStatus)
-                                        }
-                                      >
-                                        <CheckCircle2 className="size-4" />
-                                        {col.nextLabel}
-                                      </Button>
                                       {col.key === "ready" &&
-                                        order.fulfillmentType === "DELIVERY" && (
+                                      order.fulfillmentType === "DELIVERY" ? (
+                                        <>
                                           <Button
                                             size="sm"
-                                            variant="outline"
-                                            className="h-9"
+                                            className="h-9 flex-1 gap-1.5"
                                             onClick={() =>
                                               void advanceOrder(
                                                 order,
@@ -449,15 +460,37 @@ export default function KitchenPage() {
                                               )
                                             }
                                           >
-                                            Entrega
+                                            <CheckCircle2 className="size-4" />
+                                            Saiu para entrega
                                           </Button>
-                                        )}
+                                          <Button
+                                            size="sm"
+                                            variant="outline"
+                                            className="h-9"
+                                            onClick={() =>
+                                              void advanceOrder(order, "COMPLETED")
+                                            }
+                                          >
+                                            Concluir
+                                          </Button>
+                                        </>
+                                      ) : (
+                                        <Button
+                                          size="sm"
+                                          className="h-9 flex-1 gap-1.5"
+                                          onClick={() =>
+                                            void advanceOrder(order, col.nextStatus)
+                                          }
+                                        >
+                                          <CheckCircle2 className="size-4" />
+                                          {col.nextLabel}
+                                        </Button>
+                                      )}
                                     </div>
                                   )}
                                 </CardContent>
                               </Card>
-                            )
-                          })
+                            ))
                         )}
                       </div>
                     </section>
@@ -498,6 +531,7 @@ export default function KitchenPage() {
             </Tabs>
           )}
         </div>
+        </RequirePermission>
       </SidebarInset>
     </SidebarProvider>
   )

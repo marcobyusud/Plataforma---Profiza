@@ -1,4 +1,11 @@
 import { RoleType } from "@prisma/client"
+import {
+  isMailConfigured,
+  sendPasswordResetEmail,
+  sendVerificationEmail,
+} from "./mail.service"
+import { resolveEffectivePermissions, type RoleKey } from "./rbac-definitions"
+import { isTestEnv } from "../env"
 import { prisma } from "../prisma"
 import {
   generateToken,
@@ -7,7 +14,7 @@ import {
   verifyPassword,
 } from "../security/crypto"
 import { checkRateLimit } from "../security/rate-limit"
-import { slugify } from "../utils/format"
+import { sanitizeText, slugify } from "../utils/format"
 import {
   AuthError,
   ConflictError,
@@ -152,16 +159,23 @@ export async function registerUser(input: RegisterInput) {
     metadata: { tenantSlug: result.tenant.slug },
   })
 
+  const mailResult = await sendVerificationEmail({
+    to: result.user.email,
+    name: result.user.name,
+    token: verificationToken,
+  })
+
   logger.info("User registered", {
     userId: result.user.id,
     tenantId: result.tenant.id,
+    verificationEmailSent: mailResult.delivered,
   })
 
   return {
     rawToken,
     session,
-    verificationToken:
-      process.env.NODE_ENV !== "production" ? verificationToken : undefined,
+    verificationEmailSent: mailResult.delivered,
+    verificationToken: isTestEnv() ? verificationToken : undefined,
     user: {
       id: result.user.id,
       name: result.user.name,
@@ -239,7 +253,7 @@ export async function loginUser(input: {
   }
 
   const activeMembership = user.memberships.find(
-    (m) => m.tenant.status !== "SUSPENDED"
+    (m) => m.tenant.status !== "SUSPENDED" && m.tenant.status !== "CANCELLED"
   )
   if (!activeMembership) {
     throw new AuthError("Nenhuma empresa ativa vinculada a este usuário.")
@@ -337,8 +351,8 @@ export async function revokeUserSession(userId: string, targetSessionId: string)
 
 export async function switchActiveTenant(actor: ActorContext, targetTenantId: string) {
   const tenant = await prisma.tenant.findUnique({ where: { id: targetTenantId } })
-  if (!tenant || tenant.status === "SUSPENDED") {
-    throw new NotFoundError("Empresa não encontrada ou suspensa.")
+  if (!tenant || tenant.status === "SUSPENDED" || tenant.status === "CANCELLED") {
+    throw new NotFoundError("Empresa não encontrada ou inativa.")
   }
 
   if (!actor.isSuperAdmin) {
@@ -370,14 +384,27 @@ export async function switchActiveTenant(actor: ActorContext, targetTenantId: st
   return tenant
 }
 
+export async function revokeOtherSessions(userId: string, currentSessionId: string) {
+  const result = await prisma.session.updateMany({
+    where: {
+      userId,
+      id: { not: currentSessionId },
+      revokedAt: null,
+    },
+    data: { revokedAt: new Date() },
+  })
+  return { revokedCount: result.count }
+}
+
 export async function requestPasswordReset(emailRaw: string, ipAddress?: string | null) {
   const email = emailRaw.trim().toLowerCase()
   checkRateLimit(`forgot:${ipAddress || "unknown"}`, 10, 15 * 60 * 1000)
 
+  const mailConfigured = isMailConfigured()
   const user = await prisma.user.findUnique({ where: { email } })
   if (!user) {
     // Always return neutral response to prevent account enumeration
-    return { sent: true, devToken: undefined as string | undefined }
+    return { sent: true, smtpConfigured: mailConfigured, devToken: undefined as string | undefined }
   }
 
   const rawToken = generateToken(24)
@@ -390,6 +417,12 @@ export async function requestPasswordReset(emailRaw: string, ipAddress?: string 
     },
   })
 
+  await sendPasswordResetEmail({
+    to: user.email,
+    name: user.name,
+    token: rawToken,
+  })
+
   await recordAuditLog({
     actorUserId: user.id,
     actorEmail: user.email,
@@ -399,14 +432,149 @@ export async function requestPasswordReset(emailRaw: string, ipAddress?: string 
     ipAddress,
   })
 
-  const smtpConfigured = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER)
   return {
     sent: true,
-    smtpConfigured,
-    devToken:
-      !smtpConfigured && process.env.NODE_ENV !== "production"
-        ? rawToken
-        : undefined,
+    smtpConfigured: mailConfigured,
+    devToken: isTestEnv() ? rawToken : undefined,
+  }
+}
+
+export async function inspectTeamInvitation(rawToken: string) {
+  const tokenHash = sha256(rawToken.trim())
+  const invite = await prisma.invitation.findUnique({
+    where: { tokenHash },
+    include: {
+      tenant: { select: { id: true, name: true, status: true } },
+    },
+  })
+  if (
+    !invite ||
+    invite.acceptedAt ||
+    invite.expiresAt <= new Date() ||
+    invite.tenant.status === "SUSPENDED" ||
+    invite.tenant.status === "CANCELLED"
+  ) {
+    throw new NotFoundError("Convite inválido, já utilizado ou expirado.")
+  }
+
+  const existingUser = await prisma.user.findUnique({
+    where: { email: invite.email },
+    select: { id: true, name: true },
+  })
+
+  return {
+    id: invite.id,
+    email: invite.email,
+    role: invite.role,
+    tenantName: invite.tenant.name,
+    expiresAt: invite.expiresAt.toISOString(),
+    requiresAccountCreation: !existingUser,
+  }
+}
+
+export async function acceptTeamInvitation(input: {
+  token: string
+  name?: string
+  password?: string
+  ipAddress?: string | null
+  userAgent?: string | null
+}) {
+  const tokenHash = sha256(input.token.trim())
+  const invite = await prisma.invitation.findUnique({
+    where: { tokenHash },
+    include: { tenant: true },
+  })
+  if (
+    !invite ||
+    invite.acceptedAt ||
+    invite.expiresAt <= new Date() ||
+    invite.tenant.status === "SUSPENDED" ||
+    invite.tenant.status === "CANCELLED"
+  ) {
+    throw new ValidationError("Convite inválido, já utilizado ou expirado.")
+  }
+
+  const result = await prisma.$transaction(async (tx) => {
+    let user = await tx.user.findUnique({ where: { email: invite.email } })
+    if (!user) {
+      if (!input.name || input.name.trim().length < 2) {
+        throw new ValidationError("Informe seu nome completo para criar o acesso.")
+      }
+      if (!input.password || input.password.length < 8) {
+        throw new ValidationError("Defina uma senha com no mínimo 8 caracteres.")
+      }
+      user = await tx.user.create({
+        data: {
+          name: sanitizeText(input.name, 120),
+          email: invite.email,
+          passwordHash: hashPassword(input.password),
+          emailVerifiedAt: new Date(),
+        },
+      })
+    }
+
+    const membership = await tx.tenantMember.upsert({
+      where: {
+        tenantId_userId: { tenantId: invite.tenantId, userId: user.id },
+      },
+      update: {
+        role: invite.role,
+        storeId: invite.storeId,
+        active: true,
+      },
+      create: {
+        tenantId: invite.tenantId,
+        storeId: invite.storeId,
+        userId: user.id,
+        role: invite.role,
+        active: true,
+      },
+    })
+
+    await tx.invitation.update({
+      where: { id: invite.id },
+      data: { acceptedAt: new Date() },
+    })
+
+    return { user, membership }
+  })
+
+  const { rawToken, session } = await createSessionRecord({
+    userId: result.user.id,
+    tenantId: invite.tenantId,
+    ipAddress: input.ipAddress,
+    userAgent: input.userAgent,
+  })
+
+  await recordAuditLog({
+    tenantId: invite.tenantId,
+    actorUserId: result.user.id,
+    actorEmail: result.user.email,
+    action: "INVITATION_ACCEPTED",
+    entityType: "INVITATION",
+    entityId: invite.id,
+    ipAddress: input.ipAddress,
+    metadata: { role: invite.role },
+  })
+
+  const perms = resolveEffectivePermissions(
+    result.membership.role as RoleKey,
+    result.user.isSuperAdmin
+  )
+
+  return {
+    rawToken,
+    session,
+    permissions: Array.from(perms),
+    user: {
+      id: result.user.id,
+      name: result.user.name,
+      email: result.user.email,
+      isSuperAdmin: result.user.isSuperAdmin,
+      tenantId: invite.tenantId,
+      tenantName: invite.tenant.name,
+      role: result.membership.role,
+    },
   }
 }
 

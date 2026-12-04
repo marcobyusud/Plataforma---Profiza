@@ -18,6 +18,36 @@ import { AppSidebar } from "@/components/layout/app-sidebar"
 import { ProfizaIntegrationCard } from "@/components/profiza/integration-card"
 import { ProfizaErrorState } from "@/components/profiza/error-state"
 import { ProfizaLoadingState } from "@/components/profiza/loading-state"
+import { RequirePermission } from "@/components/profiza/require-permission"
+
+const INTEGRATION_LABELS: Record<string, string> = {
+  WHATSAPP_CLOUD: "WhatsApp Cloud API",
+  MERCADO_PAGO: "Mercado Pago",
+  PAGARME: "Pagar.me",
+}
+
+const ROLE_LABELS: Record<string, string> = {
+  SUPER_ADMIN: "Super Admin",
+  OWNER: "Proprietário",
+  ADMIN: "Administrador",
+  MANAGER: "Gerente",
+  ATTENDANT: "Atendente",
+  KITCHEN: "Operador de cozinha",
+  FINANCE: "Financeiro",
+}
+
+const PLAN_LABELS: Record<string, string> = {
+  STARTER: "Starter",
+  PRO: "Pro",
+  ENTERPRISE: "Enterprise",
+}
+
+const TENANT_STATUS_LABELS: Record<string, string> = {
+  ACTIVE: "Ativa",
+  TRIAL: "Período de testes",
+  SUSPENDED: "Suspensa",
+  CANCELLED: "Cancelada",
+}
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -241,7 +271,7 @@ export default function AdminPage() {
           documentCnpj: tenantCnpj || null,
         }),
       })
-      toast.success("Preferências da empresa salvas no PostgreSQL!")
+      toast.success("Preferências da empresa salvas com sucesso!")
       await Promise.all([loadAll(), refresh()])
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Erro ao salvar.")
@@ -393,6 +423,17 @@ export default function AdminPage() {
           )}
         </header>
 
+        <RequirePermission
+          anyOf={[
+            "admin:settings",
+            "admin:stores",
+            "admin:users",
+            "admin:roles",
+            "admin:integrations",
+            "admin:audit",
+            "superadmin:tenants",
+          ]}
+        >
         <main className="mx-auto w-full max-w-[1440px] p-4 sm:p-6">
           {error ? (
             <ProfizaErrorState description={error} onRetry={() => void loadAll()} />
@@ -510,16 +551,24 @@ export default function AdminPage() {
                             <Switch
                               checked={s.onlineOrdersEnabled}
                               onCheckedChange={async (checked) => {
-                                await apiFetch("/api/admin/stores", {
-                                  method: "POST",
-                                  body: JSON.stringify({
-                                    id: s.id,
-                                    name: s.name,
-                                    onlineOrdersEnabled: checked,
-                                  }),
-                                })
-                                toast.success("Preferência atualizada!")
-                                await loadAll()
+                                try {
+                                  await apiFetch("/api/admin/stores", {
+                                    method: "POST",
+                                    body: JSON.stringify({
+                                      id: s.id,
+                                      name: s.name,
+                                      onlineOrdersEnabled: checked,
+                                    }),
+                                  })
+                                  toast.success("Preferência atualizada!")
+                                  await loadAll()
+                                } catch (err) {
+                                  toast.error(
+                                    err instanceof Error
+                                      ? err.message
+                                      : "Erro ao atualizar preferência."
+                                  )
+                                }
                               }}
                             />
                           </label>
@@ -528,16 +577,24 @@ export default function AdminPage() {
                             <Switch
                               checked={s.lowStockAlerts}
                               onCheckedChange={async (checked) => {
-                                await apiFetch("/api/admin/stores", {
-                                  method: "POST",
-                                  body: JSON.stringify({
-                                    id: s.id,
-                                    name: s.name,
-                                    lowStockAlerts: checked,
-                                  }),
-                                })
-                                toast.success("Preferência atualizada!")
-                                await loadAll()
+                                try {
+                                  await apiFetch("/api/admin/stores", {
+                                    method: "POST",
+                                    body: JSON.stringify({
+                                      id: s.id,
+                                      name: s.name,
+                                      lowStockAlerts: checked,
+                                    }),
+                                  })
+                                  toast.success("Preferência atualizada!")
+                                  await loadAll()
+                                } catch (err) {
+                                  toast.error(
+                                    err instanceof Error
+                                      ? err.message
+                                      : "Erro ao atualizar alerta."
+                                  )
+                                }
                               }}
                             />
                           </label>
@@ -604,8 +661,10 @@ export default function AdminPage() {
                                   }
                                 }}
                               >
-                                <SelectTrigger className="h-8 w-40">
-                                  <SelectValue>{m.role}</SelectValue>
+                                <SelectTrigger className="h-8 w-44">
+                                  <SelectValue>
+                                    {ROLE_LABELS[m.role] || m.role}
+                                  </SelectValue>
                                 </SelectTrigger>
                                 <SelectContent>
                                   {workspace.roles
@@ -628,15 +687,23 @@ export default function AdminPage() {
                               <Switch
                                 checked={m.active}
                                 onCheckedChange={async (checked) => {
-                                  await apiFetch("/api/admin/members", {
-                                    method: "PATCH",
-                                    body: JSON.stringify({
-                                      memberId: m.id,
-                                      active: checked,
-                                    }),
-                                  })
-                                  toast.success("Status do usuário atualizado.")
-                                  await loadAll()
+                                  try {
+                                    await apiFetch("/api/admin/members", {
+                                      method: "PATCH",
+                                      body: JSON.stringify({
+                                        memberId: m.id,
+                                        active: checked,
+                                      }),
+                                    })
+                                    toast.success("Status do usuário atualizado.")
+                                    await loadAll()
+                                  } catch (err) {
+                                    toast.error(
+                                      err instanceof Error
+                                        ? err.message
+                                        : "Erro ao alterar status do usuário."
+                                    )
+                                  }
                                 }}
                               />
                             </TableCell>
@@ -660,12 +727,20 @@ export default function AdminPage() {
                     lastError={getInt("WHATSAPP_CLOUD")?.lastError}
                     onConfigure={() => setIntModal("WHATSAPP_CLOUD")}
                     onTest={async () => {
-                      const res = await apiFetch<{ connected: boolean; message?: string }>(
-                        "/api/whatsapp/config"
-                      )
-                      if (res.connected) toast.success("WhatsApp conectado!")
-                      else toast.warning(res.message || "Credenciais não configuradas.")
-                      await loadAll()
+                      try {
+                        const res = await apiFetch<{ connected: boolean; message?: string }>(
+                          "/api/whatsapp/config"
+                        )
+                        if (res.connected) toast.success("WhatsApp conectado!")
+                        else toast.warning(res.message || "Credenciais não configuradas.")
+                        await loadAll()
+                      } catch (err) {
+                        toast.error(
+                          err instanceof Error
+                            ? err.message
+                            : "Erro ao testar conexão com WhatsApp."
+                        )
+                      }
                     }}
                   />
                   <ProfizaIntegrationCard
@@ -692,8 +767,30 @@ export default function AdminPage() {
               {/* Tab 4: Sessions & Audit Logs */}
               <TabsContent value="security" className="space-y-4">
                 <Card className="rounded-[8px]">
-                  <CardHeader>
+                  <CardHeader className="flex-row items-center justify-between gap-2">
                     <CardTitle className="text-sm">Dispositivos e sessões ativas</CardTitle>
+                    {sessions.filter((s) => !s.isCurrent).length > 0 && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 text-xs text-destructive hover:text-destructive"
+                        onClick={async () => {
+                          try {
+                            await apiFetch("/api/auth/sessions", { method: "POST" })
+                            toast.success("Todas as outras sessões foram encerradas.")
+                            await loadAll()
+                          } catch (err) {
+                            toast.error(
+                              err instanceof Error
+                                ? err.message
+                                : "Não foi possível encerrar outras sessões."
+                            )
+                          }
+                        }}
+                      >
+                        Encerrar outras sessões
+                      </Button>
+                    )}
                   </CardHeader>
                   <CardContent className="space-y-2">
                     {sessions.map((s) => (
@@ -721,12 +818,20 @@ export default function AdminPage() {
                             size="sm"
                             className="h-7 text-destructive"
                             onClick={async () => {
-                              await apiFetch("/api/auth/sessions", {
-                                method: "DELETE",
-                                body: JSON.stringify({ sessionId: s.id }),
-                              })
-                              toast.success("Sessão revogada.")
-                              await loadAll()
+                              try {
+                                await apiFetch("/api/auth/sessions", {
+                                  method: "DELETE",
+                                  body: JSON.stringify({ sessionId: s.id }),
+                                })
+                                toast.success("Sessão revogada.")
+                                await loadAll()
+                              } catch (err) {
+                                toast.error(
+                                  err instanceof Error
+                                    ? err.message
+                                    : "Erro ao revogar sessão."
+                                )
+                              }
                             }}
                           >
                             <Trash2 className="mr-1 size-3.5" />
@@ -821,21 +926,31 @@ export default function AdminPage() {
                                   value={t.plan}
                                   onValueChange={async (plan) => {
                                     if (!plan) return
-                                    await apiFetch("/api/admin/tenants", {
-                                      method: "PATCH",
-                                      body: JSON.stringify({ tenantId: t.id, plan }),
-                                    })
-                                    toast.success("Plano atualizado!")
-                                    await loadAll()
+                                    try {
+                                      await apiFetch("/api/admin/tenants", {
+                                        method: "PATCH",
+                                        body: JSON.stringify({ tenantId: t.id, plan }),
+                                      })
+                                      toast.success("Plano atualizado!")
+                                      await loadAll()
+                                    } catch (err) {
+                                      toast.error(
+                                        err instanceof Error
+                                          ? err.message
+                                          : "Erro ao atualizar plano."
+                                      )
+                                    }
                                   }}
                                 >
                                   <SelectTrigger className="h-8 w-32">
-                                    <SelectValue>{t.plan}</SelectValue>
+                                    <SelectValue>
+                                      {PLAN_LABELS[t.plan] || t.plan}
+                                    </SelectValue>
                                   </SelectTrigger>
                                   <SelectContent>
-                                    <SelectItem value="STARTER">STARTER</SelectItem>
-                                    <SelectItem value="PRO">PRO</SelectItem>
-                                    <SelectItem value="ENTERPRISE">ENTERPRISE</SelectItem>
+                                    <SelectItem value="STARTER">Starter</SelectItem>
+                                    <SelectItem value="PRO">Pro</SelectItem>
+                                    <SelectItem value="ENTERPRISE">Enterprise</SelectItem>
                                   </SelectContent>
                                 </Select>
                               </TableCell>
@@ -844,21 +959,31 @@ export default function AdminPage() {
                                   value={t.status}
                                   onValueChange={async (status) => {
                                     if (!status) return
-                                    await apiFetch("/api/admin/tenants", {
-                                      method: "PATCH",
-                                      body: JSON.stringify({ tenantId: t.id, status }),
-                                    })
-                                    toast.success("Status da empresa atualizado!")
-                                    await loadAll()
+                                    try {
+                                      await apiFetch("/api/admin/tenants", {
+                                        method: "PATCH",
+                                        body: JSON.stringify({ tenantId: t.id, status }),
+                                      })
+                                      toast.success("Status da empresa atualizado!")
+                                      await loadAll()
+                                    } catch (err) {
+                                      toast.error(
+                                        err instanceof Error
+                                          ? err.message
+                                          : "Erro ao atualizar status da empresa."
+                                      )
+                                    }
                                   }}
                                 >
-                                  <SelectTrigger className="h-8 w-32">
-                                    <SelectValue>{t.status}</SelectValue>
+                                  <SelectTrigger className="h-8 w-36">
+                                    <SelectValue>
+                                      {TENANT_STATUS_LABELS[t.status] || t.status}
+                                    </SelectValue>
                                   </SelectTrigger>
                                   <SelectContent>
-                                    <SelectItem value="ACTIVE">ACTIVE</SelectItem>
-                                    <SelectItem value="TRIAL">TRIAL</SelectItem>
-                                    <SelectItem value="SUSPENDED">SUSPENDED</SelectItem>
+                                    <SelectItem value="ACTIVE">Ativa</SelectItem>
+                                    <SelectItem value="TRIAL">Período de testes</SelectItem>
+                                    <SelectItem value="SUSPENDED">Suspensa</SelectItem>
                                   </SelectContent>
                                 </Select>
                               </TableCell>
@@ -946,7 +1071,7 @@ export default function AdminPage() {
               />
               <Select value={mRole} onValueChange={(v) => setMRole(v ?? "ATTENDANT")}>
                 <SelectTrigger className="w-full">
-                  <SelectValue>{mRole}</SelectValue>
+                  <SelectValue>{ROLE_LABELS[mRole] || mRole}</SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="ADMIN">Administrador</SelectItem>
@@ -973,17 +1098,29 @@ export default function AdminPage() {
         </Dialog>
 
         {/* Integration Credentials Dialog */}
-        <Dialog open={Boolean(intModal)} onOpenChange={(o) => !o && setIntModal(null)}>
+        <Dialog
+          open={Boolean(intModal)}
+          onOpenChange={(o) => {
+            if (!o) {
+              setIntModal(null)
+              setIntToken("")
+              setIntSecondary("")
+              setIntWebhookSecret("")
+            }
+          }}
+        >
           <DialogContent>
             <DialogHeader>
-              <DialogTitle>Configurar {intModal}</DialogTitle>
+              <DialogTitle>
+                Configurar {intModal ? INTEGRATION_LABELS[intModal] || intModal : ""}
+              </DialogTitle>
               <DialogDescription>
-                Credenciais armazenadas com criptografia AES-256-GCM no banco PostgreSQL.
+                Credenciais armazenadas com criptografia AES-256-GCM.
               </DialogDescription>
             </DialogHeader>
             <form className="space-y-3" onSubmit={handleSaveIntegration}>
               <Input
-                required
+                required={intModal === "WHATSAPP_CLOUD"}
                 value={intSecondary}
                 onChange={(e) => setIntSecondary(e.target.value)}
                 placeholder={
@@ -1055,7 +1192,7 @@ export default function AdminPage() {
               />
               <Select value={ntPlan} onValueChange={(v) => setNtPlan(v ?? "PRO")}>
                 <SelectTrigger className="w-full">
-                  <SelectValue>{ntPlan}</SelectValue>
+                  <SelectValue>{PLAN_LABELS[ntPlan] || ntPlan}</SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="STARTER">STARTER (R$ 149/mês)</SelectItem>
@@ -1078,6 +1215,7 @@ export default function AdminPage() {
             </form>
           </DialogContent>
         </Dialog>
+        </RequirePermission>
       </SidebarInset>
     </SidebarProvider>
   )

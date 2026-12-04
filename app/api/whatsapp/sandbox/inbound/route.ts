@@ -3,7 +3,8 @@ import { z } from "zod"
 import { requirePermission, validateOriginForMutation } from "@/lib/auth/session"
 import { processInboundWhatsAppEvent } from "@/lib/services/whatsapp.service"
 import { generateToken } from "@/lib/security/crypto"
-import { handleApiError } from "@/lib/errors"
+import { isProduction } from "@/lib/env"
+import { ForbiddenError, handleApiError } from "@/lib/errors"
 
 const schema = z.object({
   fromPhone: z.string().min(8).max(30),
@@ -13,13 +14,17 @@ const schema = z.object({
 
 /**
  * Authenticated Sandbox/QA endpoint for testing the E-Cardápio -> WhatsApp chatbot flow
- * without requiring live Meta Cloud API credentials. Clearly isolated from the signed
- * production webhook `/api/webhooks/whatsapp/meta`.
+ * in development/staging. Disabled by default in production.
  */
 export async function POST(req: NextRequest) {
   try {
+    if (isProduction() && process.env.ALLOW_WHATSAPP_SANDBOX !== "true") {
+      throw new ForbiddenError(
+        "O simulador Sandbox WhatsApp está desabilitado em produção."
+      )
+    }
     validateOriginForMutation(req)
-    const actor = await requirePermission("whatsapp:send", req)
+    const actor = await requirePermission("whatsapp:manage", req)
     const body = schema.parse(await req.json())
     const result = await processInboundWhatsAppEvent({
       tenantId: actor.tenantId,

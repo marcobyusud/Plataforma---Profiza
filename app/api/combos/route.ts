@@ -3,6 +3,7 @@ import { z } from "zod"
 import { requirePermission, validateOriginForMutation } from "@/lib/auth/session"
 import { createCombo, listCombos } from "@/lib/services/catalog.service"
 import { handleApiError } from "@/lib/errors"
+import { mediaUrlSchema } from "@/lib/utils/media-validation"
 
 export async function GET(req: NextRequest) {
   try {
@@ -18,7 +19,7 @@ const schema = z.object({
   name: z.string().min(2).max(120),
   description: z.string().max(500).nullable().optional(),
   categoryId: z.string().nullable().optional(),
-  imageUrl: z.string().max(500).nullable().optional(),
+  imageUrl: mediaUrlSchema,
   priceCents: z.number().int().min(0),
   items: z
     .array(

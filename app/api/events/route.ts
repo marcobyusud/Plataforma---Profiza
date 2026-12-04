@@ -1,5 +1,6 @@
 import type { NextRequest } from "next/server"
 import { requireAuth } from "@/lib/auth/session"
+import { prisma } from "@/lib/prisma"
 import {
   getEventsSince,
   subscribeTenantEvents,
@@ -16,6 +17,22 @@ export async function GET(req: NextRequest) {
     const encoder = new TextEncoder()
     let unsubscribe: (() => void) | null = null
     let heartbeat: ReturnType<typeof setInterval> | null = null
+    let sessionCheck: ReturnType<typeof setInterval> | null = null
+
+    const cleanup = () => {
+      if (unsubscribe) {
+        unsubscribe()
+        unsubscribe = null
+      }
+      if (heartbeat) {
+        clearInterval(heartbeat)
+        heartbeat = null
+      }
+      if (sessionCheck) {
+        clearInterval(sessionCheck)
+        sessionCheck = null
+      }
+    }
 
     const stream = new ReadableStream({
       start(controller) {
@@ -27,7 +44,7 @@ export async function GET(req: NextRequest) {
               )
             )
           } catch {
-            // client closed stream
+            cleanup()
           }
         }
 
@@ -47,17 +64,37 @@ export async function GET(req: NextRequest) {
         }
 
         unsubscribe = subscribeTenantEvents(actor.tenantId, pushEvent)
+
         heartbeat = setInterval(() => {
           try {
             controller.enqueue(encoder.encode(`: keepalive ${Date.now()}\n\n`))
           } catch {
-            // closed
+            cleanup()
           }
         }, 25000)
 
+        // Revalidate session every 5 minutes so revoked sessions close the SSE stream
+        sessionCheck = setInterval(() => {
+          void prisma.session
+            .findUnique({
+              where: { id: actor.sessionId },
+              select: { revokedAt: true, expiresAt: true },
+            })
+            .then((sess) => {
+              if (!sess || sess.revokedAt || sess.expiresAt < new Date()) {
+                cleanup()
+                try {
+                  controller.close()
+                } catch {
+                  // already closed
+                }
+              }
+            })
+            .catch(() => undefined)
+        }, 5 * 60 * 1000)
+
         req.signal.addEventListener("abort", () => {
-          if (unsubscribe) unsubscribe()
-          if (heartbeat) clearInterval(heartbeat)
+          cleanup()
           try {
             controller.close()
           } catch {
@@ -66,16 +103,16 @@ export async function GET(req: NextRequest) {
         })
       },
       cancel() {
-        if (unsubscribe) unsubscribe()
-        if (heartbeat) clearInterval(heartbeat)
+        cleanup()
       },
     })
 
     return new Response(stream, {
       headers: {
-        "Content-Type": "text/event-stream",
+        "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-cache, no-transform",
         Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
       },
     })
   } catch (error) {

@@ -7,6 +7,7 @@ import {
   updateMenuSettings,
 } from "@/lib/services/menu.service"
 import { handleApiError } from "@/lib/errors"
+import { mediaUrlSchema } from "@/lib/utils/media-validation"
 
 export async function GET(req: NextRequest) {
   try {
@@ -22,8 +23,8 @@ const patchSchema = z.object({
   slug: z.string().min(3).max(64).optional(),
   title: z.string().min(2).max(120).optional(),
   description: z.string().max(500).nullable().optional(),
-  logoUrl: z.string().max(500).nullable().optional(),
-  bannerUrl: z.string().max(500).nullable().optional(),
+  logoUrl: mediaUrlSchema,
+  bannerUrl: mediaUrlSchema,
   bannerText: z.string().max(180).nullable().optional(),
   accentColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
   publicationStatus: z.nativeEnum(MenuPublicationStatus).optional(),

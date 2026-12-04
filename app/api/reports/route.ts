@@ -5,20 +5,40 @@ import {
   getAnalyticsReport,
   type ReportPreset,
 } from "@/lib/services/reports.service"
-import { handleApiError } from "@/lib/errors"
+import { handleApiError, ValidationError } from "@/lib/errors"
+
+const ALLOWED_PRESETS = new Set<ReportPreset>([
+  "today",
+  "7d",
+  "30d",
+  "this_month",
+  "last_month",
+  "custom",
+])
 
 export async function GET(req: NextRequest) {
   try {
     const actor = await requireAuth(req)
     const sp = req.nextUrl.searchParams
     const format = sp.get("format")
-    const preset = (sp.get("preset") as ReportPreset) || "30d"
+    const scope = sp.get("scope")
+    const rawPreset = sp.get("preset") || "30d"
+    if (!ALLOWED_PRESETS.has(rawPreset as ReportPreset)) {
+      throw new ValidationError("Período de relatório inválido.")
+    }
+    const preset = rawPreset as ReportPreset
     const from = sp.get("from")
     const to = sp.get("to")
+    const storeId = sp.get("storeId") || undefined
 
     if (format === "csv") {
       assertPermission(actor, "reports:export")
-      const csv = await exportReportCsv(actor.tenantId, { preset, from, to })
+      const csv = await exportReportCsv(actor.tenantId, {
+        preset,
+        from,
+        to,
+        storeId,
+      })
       return new NextResponse(csv, {
         status: 200,
         headers: {
@@ -28,8 +48,18 @@ export async function GET(req: NextRequest) {
       })
     }
 
-    assertPermission(actor, "dashboard:read")
-    const report = await getAnalyticsReport(actor.tenantId, { preset, from, to })
+    if (scope === "dashboard") {
+      assertPermission(actor, "dashboard:read")
+    } else {
+      assertPermission(actor, "reports:read")
+    }
+
+    const report = await getAnalyticsReport(actor.tenantId, {
+      preset,
+      from,
+      to,
+      storeId,
+    })
     return NextResponse.json(report)
   } catch (error) {
     return handleApiError(error, "GET /api/reports")

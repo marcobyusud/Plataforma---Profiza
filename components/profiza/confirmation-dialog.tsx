@@ -2,6 +2,7 @@
 
 import * as React from "react"
 import { AlertTriangle, Loader2 } from "lucide-react"
+import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -44,6 +45,10 @@ export function ProfizaConfirmationDialog({
     try {
       await onConfirm()
       setOpen(false)
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Não foi possível concluir a ação."
+      )
     } finally {
       setBusy(false)
     }

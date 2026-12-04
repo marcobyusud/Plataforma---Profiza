@@ -508,6 +508,36 @@ export async function anonymizeCustomerLgpd(
         deliveryAddressJson: Prisma.JsonNull,
       },
     })
+    await tx.whatsAppConversation.updateMany({
+      where: { customerId: existing.id, tenantId: actor.tenantId },
+      data: {
+        customerName: `Titular Anonimizado #${anonSuffix}`,
+        phone: `ANON-${anonSuffix}`,
+        waContactId: `anon_${existing.id}`,
+        lastMessagePreview: "[Dados anonimizados LGPD]",
+      },
+    })
+    const convIds = await tx.whatsAppConversation.findMany({
+      where: { customerId: existing.id, tenantId: actor.tenantId },
+      select: { id: true },
+    })
+    if (convIds.length > 0) {
+      await tx.whatsAppMessage.updateMany({
+        where: {
+          tenantId: actor.tenantId,
+          conversationId: { in: convIds.map((c) => c.id) },
+        },
+        data: { content: "[Conteúdo anonimizado conforme LGPD]", mediaUrl: null },
+      })
+    }
+    await tx.cart.updateMany({
+      where: { customerId: existing.id, tenantId: actor.tenantId },
+      data: {
+        customerName: `Titular Anonimizado #${anonSuffix}`,
+        customerPhone: null,
+        deliveryAddressJson: Prisma.JsonNull,
+      },
+    })
   })
 
   await recordAuditLog({

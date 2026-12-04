@@ -8,10 +8,43 @@ import {
 import { prisma, centsToDecimal, decimalToCents } from "../prisma"
 import { generateToken, hashPassword, sha256 } from "../security/crypto"
 import { sanitizeText, slugify } from "../utils/format"
-import { ConflictError, ForbiddenError, NotFoundError } from "../errors"
+import {
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+  ValidationError,
+} from "../errors"
 import type { ActorContext } from "../auth/session"
 import { recordAuditLog } from "./audit.service"
-import { ALL_PERMISSIONS, DEFAULT_ROLE_MATRIX } from "./rbac-definitions"
+import {
+  ALL_PERMISSIONS,
+  DEFAULT_ROLE_MATRIX,
+  type RoleKey,
+} from "./rbac-definitions"
+import { sendTeamInvitationEmail } from "./mail.service"
+import { isTestEnv } from "../env"
+
+const ROLE_HIERARCHY: Record<RoleType, number> = {
+  SUPER_ADMIN: 100,
+  OWNER: 80,
+  ADMIN: 60,
+  MANAGER: 40,
+  FINANCE: 30,
+  ATTENDANT: 20,
+  KITCHEN: 10,
+}
+
+async function assertStoreInTenant(tenantId: string, storeId: string | null | undefined) {
+  if (!storeId) return null
+  const store = await prisma.store.findFirst({
+    where: { id: storeId, tenantId, deletedAt: null },
+    select: { id: true },
+  })
+  if (!store) {
+    throw new NotFoundError("Unidade/loja não encontrada neste ambiente.")
+  }
+  return store.id
+}
 
 // =============================================================================
 // STORES & TENANT SETTINGS
@@ -265,6 +298,20 @@ export async function upsertStore(
     return updated
   }
 
+  const subscription = await prisma.subscription.findUnique({
+    where: { tenantId: actor.tenantId },
+  })
+  if (subscription) {
+    const activeStores = await prisma.store.count({
+      where: { tenantId: actor.tenantId, deletedAt: null },
+    })
+    if (activeStores >= subscription.maxStores) {
+      throw new ValidationError(
+        `Limite do plano atingido: máximo de ${subscription.maxStores} unidade(s). Faça upgrade do plano para adicionar mais lojas.`
+      )
+    }
+  }
+
   const slug = `${slugify(input.name) || "unidade"}-${Date.now().toString(36).slice(-4)}`
   const created = await prisma.store.create({
     data: {
@@ -316,6 +363,34 @@ export async function inviteMember(
   if (input.role === RoleType.SUPER_ADMIN && !actor.isSuperAdmin) {
     throw new ForbiddenError("Apenas Super Admins podem atribuir a função SUPER_ADMIN.")
   }
+  if (
+    !actor.isSuperAdmin &&
+    ROLE_HIERARCHY[input.role] >= ROLE_HIERARCHY[actor.role as RoleType] &&
+    actor.role !== "OWNER"
+  ) {
+    throw new ForbiddenError(
+      "Você não pode atribuir uma função igual ou superior à sua."
+    )
+  }
+
+  const validStoreId = await assertStoreInTenant(
+    actor.tenantId,
+    input.storeId !== undefined ? input.storeId : actor.storeId
+  )
+
+  const subscription = await prisma.subscription.findUnique({
+    where: { tenantId: actor.tenantId },
+  })
+  if (subscription) {
+    const activeMembers = await prisma.tenantMember.count({
+      where: { tenantId: actor.tenantId, active: true },
+    })
+    if (activeMembers >= subscription.maxUsers) {
+      throw new ValidationError(
+        `Limite do plano atingido: máximo de ${subscription.maxUsers} usuário(s) ativos.`
+      )
+    }
+  }
 
   const email = input.email.trim().toLowerCase()
   const existingUser = await prisma.user.findUnique({ where: { email } })
@@ -329,33 +404,10 @@ export async function inviteMember(
     if (existingMember) {
       throw new ConflictError("Este usuário já faz parte da equipe.")
     }
-
-    const member = await prisma.tenantMember.create({
-      data: {
-        tenantId: actor.tenantId,
-        storeId: input.storeId ?? actor.storeId,
-        userId: existingUser.id,
-        role: input.role,
-        active: true,
-      },
-    })
-
-    await recordAuditLog({
-      tenantId: actor.tenantId,
-      actorUserId: actor.userId,
-      actorEmail: actor.email,
-      action: "MEMBER_ADDED",
-      entityType: "TENANT_MEMBER",
-      entityId: member.id,
-      ipAddress: actor.ipAddress,
-      metadata: { email, role: input.role },
-    })
-
-    return { mode: "added_existing", member }
   }
 
-  // If password + name provided by admin, create account directly; otherwise generate invite token
-  if (input.name && input.password && input.password.length >= 8) {
+  // If password + name provided by admin for a brand-new user, create account directly
+  if (!existingUser && input.name && input.password && input.password.length >= 8) {
     const created = await prisma.$transaction(async (tx) => {
       const user = await tx.user.create({
         data: {
@@ -368,7 +420,7 @@ export async function inviteMember(
       const member = await tx.tenantMember.create({
         data: {
           tenantId: actor.tenantId,
-          storeId: input.storeId ?? actor.storeId,
+          storeId: validStoreId,
           userId: user.id,
           role: input.role,
           active: true,
@@ -391,17 +443,26 @@ export async function inviteMember(
     return { mode: "created_user", member: created.member }
   }
 
+  // Always use explicit invitation flow (including for existing users of other tenants, requiring consent)
   const rawToken = generateToken(24)
   const invite = await prisma.invitation.create({
     data: {
       tenantId: actor.tenantId,
-      storeId: input.storeId ?? actor.storeId,
+      storeId: validStoreId,
       email,
       role: input.role,
       tokenHash: sha256(rawToken),
       invitedBy: actor.userId,
       expiresAt: new Date(Date.now() + 7 * 86400 * 1000),
     },
+  })
+
+  const mailResult = await sendTeamInvitationEmail({
+    to: email,
+    tenantName: actor.tenantName,
+    roleLabel: DEFAULT_ROLE_MATRIX[input.role as RoleKey]?.label || input.role,
+    inviterName: actor.name,
+    token: rawToken,
   })
 
   await recordAuditLog({
@@ -412,13 +473,20 @@ export async function inviteMember(
     entityType: "INVITATION",
     entityId: invite.id,
     ipAddress: actor.ipAddress,
-    metadata: { email, role: input.role },
+    metadata: { email, role: input.role, emailDelivered: mailResult.delivered },
   })
 
   return {
     mode: "invited",
-    invitation: invite,
-    inviteToken: rawToken,
+    emailSent: mailResult.delivered,
+    invitation: {
+      id: invite.id,
+      email: invite.email,
+      role: invite.role,
+      storeId: invite.storeId,
+      expiresAt: invite.expiresAt.toISOString(),
+    },
+    inviteToken: isTestEnv() ? rawToken : undefined,
   }
 }
 
@@ -435,19 +503,43 @@ export async function updateMemberPermissions(
 ) {
   const existing = await prisma.tenantMember.findFirst({
     where: { id: memberId, tenantId: actor.tenantId },
+    include: { user: { select: { isSuperAdmin: true } } },
   })
   if (!existing) throw new NotFoundError("Membro da equipe não encontrado.")
 
-  if (input.role === RoleType.SUPER_ADMIN && !actor.isSuperAdmin) {
-    throw new ForbiddenError("Apenas Super Admins podem definir SUPER_ADMIN.")
+  if (!actor.isSuperAdmin) {
+    if (existing.user.isSuperAdmin || existing.role === RoleType.SUPER_ADMIN) {
+      throw new ForbiddenError("Não é permitido alterar um Super Admin.")
+    }
+    if (
+      existing.role === RoleType.OWNER &&
+      actor.role !== "OWNER"
+    ) {
+      throw new ForbiddenError("Apenas Proprietários podem alterar outro Proprietário.")
+    }
+    if (input.role === RoleType.SUPER_ADMIN) {
+      throw new ForbiddenError("Apenas Super Admins podem definir SUPER_ADMIN.")
+    }
+    if (
+      input.role !== undefined &&
+      input.role === RoleType.OWNER &&
+      actor.role !== "OWNER"
+    ) {
+      throw new ForbiddenError("Apenas Proprietários podem promover para Proprietário.")
+    }
   }
+
+  const validStoreId =
+    input.storeId !== undefined
+      ? await assertStoreInTenant(actor.tenantId, input.storeId)
+      : undefined
 
   const updated = await prisma.tenantMember.update({
     where: { id: existing.id },
     data: {
       ...(input.role !== undefined ? { role: input.role } : {}),
       ...(input.active !== undefined ? { active: input.active } : {}),
-      ...(input.storeId !== undefined ? { storeId: input.storeId } : {}),
+      ...(validStoreId !== undefined ? { storeId: validStoreId } : {}),
       ...(input.customPermissions !== undefined
         ? { customPermissions: input.customPermissions }
         : {}),

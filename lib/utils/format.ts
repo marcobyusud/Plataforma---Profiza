@@ -94,9 +94,44 @@ export function formatTimeBR(isoDate: string): string {
   })
 }
 
+export function parseBRLStrict(input: string): number | null {
+  const cleaned = input
+    .replace(/R\$/gi, "")
+    .replace(/\s+/g, "")
+    .trim()
+  if (!cleaned) return null
+  if (!/^[0-9.,]+$/.test(cleaned)) return null
+  const normalized = cleaned.includes(",")
+    ? cleaned.replace(/\./g, "").replace(",", ".")
+    : cleaned
+  if ((normalized.match(/\./g) || []).length > 1) return null
+  const parsed = Number.parseFloat(normalized)
+  if (!Number.isFinite(parsed) || parsed < 0) return null
+  return Math.round(parsed * 100)
+}
+
+export function escapeHtml(value: string | null | undefined): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+}
+
 export function escapeCsvCell(value: unknown): string {
-  const str = String(value ?? "")
-  if (str.includes(",") || str.includes('"') || str.includes("\n") || str.includes(";")) {
+  let str = String(value ?? "")
+  // Mitigate Excel/CSV Formula Injection
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`
+  }
+  if (
+    str.includes(",") ||
+    str.includes('"') ||
+    str.includes("\n") ||
+    str.includes("\r") ||
+    str.includes(";")
+  ) {
     return `"${str.replace(/"/g, '""')}"`
   }
   return str

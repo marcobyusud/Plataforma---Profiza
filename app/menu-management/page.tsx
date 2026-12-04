@@ -21,6 +21,16 @@ import { ProfizaMetricCard } from "@/components/profiza/metric-card"
 import { ProfizaStatusBadge } from "@/components/profiza/status-badge"
 import { ProfizaErrorState } from "@/components/profiza/error-state"
 import { ProfizaLoadingState } from "@/components/profiza/loading-state"
+import { RequirePermission } from "@/components/profiza/require-permission"
+import { copyToClipboardSafe } from "@/lib/utils/download"
+import { useAuth } from "@/hooks/use-auth"
+
+const MENU_STATUS_LABELS: Record<string, string> = {
+  DRAFT: "Rascunho",
+  PUBLISHED: "Publicado",
+  PAUSED: "Pausado",
+  UNAVAILABLE: "Indisponível",
+}
 import { ProfizaQrCode } from "@/components/profiza/qr-code"
 import { Button } from "@/components/ui/button"
 import {
@@ -47,6 +57,12 @@ import {
   SidebarTrigger,
 } from "@/components/ui/sidebar"
 import { apiFetch } from "@/lib/api-client"
+import { compressImageBeforeUpload } from "@/lib/utils/client-compress"
+import {
+  estimateBase64Bytes,
+  formatFileBytes,
+  isBase64DataUri,
+} from "@/lib/utils/media-validation"
 
 interface MenuDashboardData {
   settings: {
@@ -89,7 +105,10 @@ const ACCENT_PALETTE = [
 ]
 
 export default function MenuManagementPage() {
+  const { hasPermission } = useAuth()
+  const canManage = hasPermission("menu:manage")
   const [data, setData] = React.useState<MenuDashboardData | null>(null)
+  const [previewNonce, setPreviewNonce] = React.useState(0)
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState<string | null>(null)
   const [saving, setSaving] = React.useState(false)
@@ -146,18 +165,39 @@ export default function MenuManagementPage() {
 
   const uploadAsset = async (
     file: File | undefined,
-    setter: (url: string) => void
+    setter: (url: string) => void,
+    purpose: "logo" | "banner"
   ) => {
     if (!file) return
     try {
+      const originalBytes = file.size
+      const prepared = await compressImageBeforeUpload(
+        file,
+        purpose === "logo"
+          ? { maxWidth: 512, maxHeight: 512, quality: 0.82 }
+          : { maxWidth: 1440, maxHeight: 640, quality: 0.8 }
+      )
       const form = new FormData()
-      form.append("file", file)
-      const res = await apiFetch<{ url: string }>("/api/uploads", {
-        method: "POST",
-        body: form,
-      })
+      form.append("file", prepared)
+      form.append("purpose", purpose)
+      const res = await apiFetch<{ url: string; compressedSize?: number }>(
+        "/api/uploads",
+        {
+          method: "POST",
+          body: form,
+        }
+      )
       setter(res.url)
-      toast.success("Imagem enviada!")
+      const finalBytes = res.compressedSize ?? prepared.size
+      const savedPct =
+        originalBytes > 0
+          ? Math.max(0, Math.round(((originalBytes - finalBytes) / originalBytes) * 100))
+          : 0
+      toast.success(
+        savedPct > 5
+          ? `Imagem comprimida em Base64 (${formatFileBytes(originalBytes)} → ${formatFileBytes(finalBytes)} · -${savedPct}%)`
+          : `Imagem otimizada em Base64 (${formatFileBytes(finalBytes)})`
+      )
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Erro no upload.")
     }
@@ -188,6 +228,7 @@ export default function MenuManagementPage() {
           : "Configurações do E-Cardápio salvas!"
       )
       await loadData()
+      setPreviewNonce((n) => n + 1)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Erro ao salvar cardápio.")
     } finally {
@@ -195,16 +236,17 @@ export default function MenuManagementPage() {
     }
   }
 
+  const savedSlug = data?.settings.slug || slug
   const publicUrl =
-    typeof window !== "undefined" && slug
-      ? `${window.location.origin}/menu/${slug}`
+    typeof window !== "undefined" && savedSlug
+      ? `${window.location.origin}/menu/${savedSlug}`
       : data?.settings.publicUrl || ""
 
   return (
     <SidebarProvider>
       <AppSidebar />
       <SidebarInset className="min-w-0 bg-background">
-        <header className="flex h-16 items-center justify-between border-b px-4 sm:px-6">
+        <header className="flex h-16 items-center justify-between border-b px-4 sm:px-6 print:hidden">
           <div className="flex items-center gap-2">
             <SidebarTrigger className="md:hidden" />
             <div>
@@ -220,32 +262,35 @@ export default function MenuManagementPage() {
             </div>
           </div>
           <div className="flex items-center gap-2">
-            {slug && (
+            {savedSlug && (
               <Button
                 variant="outline"
                 size="sm"
                 className="gap-1.5"
-                render={<Link href={`/menu/${slug}`} target="_blank" />}
+                render={<Link href={`/menu/${savedSlug}`} target="_blank" />}
               >
                 <ExternalLink className="size-3.5" />
                 <span className="hidden sm:inline">Abrir cardápio</span>
               </Button>
             )}
-            <Button
-              size="sm"
-              disabled={saving}
-              onClick={() => void handleSave("PUBLISHED")}
-            >
-              {saving ? (
-                <Loader2 className="mr-1.5 size-4 animate-spin" />
-              ) : (
-                <CheckCircle2 className="mr-1.5 size-4" />
-              )}
-              Publicar
-            </Button>
+            {canManage && (
+              <Button
+                size="sm"
+                disabled={saving}
+                onClick={() => void handleSave("PUBLISHED")}
+              >
+                {saving ? (
+                  <Loader2 className="mr-1.5 size-4 animate-spin" />
+                ) : (
+                  <CheckCircle2 className="mr-1.5 size-4" />
+                )}
+                Publicar
+              </Button>
+            )}
           </div>
         </header>
 
+        <RequirePermission permission="menu:read">
         <main className="mx-auto w-full max-w-[1440px] space-y-5 p-4 sm:p-6">
           {error ? (
             <ProfizaErrorState description={error} onRetry={() => void loadData()} />
@@ -253,7 +298,7 @@ export default function MenuManagementPage() {
             <ProfizaLoadingState rows={4} />
           ) : (
             <>
-              <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4 print:hidden">
                 <ProfizaMetricCard
                   label="Acessos ao cardápio"
                   value={String(data.metrics.menuViews)}
@@ -366,45 +411,141 @@ export default function MenuManagementPage() {
                         <div className="grid gap-3 sm:grid-cols-2">
                           <div>
                             <label className="mb-1 block text-xs font-medium">Logo</label>
-                            <div className="flex gap-2">
-                              <Input
-                                value={logoUrl}
-                                onChange={(e) => setLogoUrl(e.target.value)}
-                                placeholder="URL ou upload"
-                              />
-                              <label className="inline-flex h-9 cursor-pointer items-center rounded-[8px] border px-2.5 hover:bg-muted">
-                                <Upload className="size-4" />
-                                <input
-                                  type="file"
-                                  accept="image/*"
-                                  className="hidden"
-                                  onChange={(e) =>
-                                    void uploadAsset(e.target.files?.[0], setLogoUrl)
-                                  }
+                            {logoUrl && isBase64DataUri(logoUrl) ? (
+                              <div className="flex items-center justify-between gap-2 rounded-[8px] border bg-muted/30 p-2">
+                                <div className="flex items-center gap-2">
+                                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                                  <img
+                                    src={logoUrl}
+                                    alt="Logo"
+                                    className="size-9 rounded object-cover"
+                                  />
+                                  <span className="text-[11px] text-muted-foreground">
+                                    Base64 · {formatFileBytes(estimateBase64Bytes(logoUrl))}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1">
+                                  <label className="inline-flex h-7 cursor-pointer items-center rounded border bg-background px-2 text-xs hover:bg-muted">
+                                    Trocar
+                                    <input
+                                      type="file"
+                                      accept="image/*"
+                                      className="hidden"
+                                      onChange={(e) => {
+                                        void uploadAsset(
+                                          e.target.files?.[0],
+                                          setLogoUrl,
+                                          "logo"
+                                        )
+                                        e.target.value = ""
+                                      }}
+                                    />
+                                  </label>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-7 px-2 text-xs text-destructive"
+                                    onClick={() => setLogoUrl("")}
+                                  >
+                                    Remover
+                                  </Button>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="flex gap-2">
+                                <Input
+                                  value={logoUrl}
+                                  onChange={(e) => setLogoUrl(e.target.value)}
+                                  placeholder="URL ou upload"
                                 />
-                              </label>
-                            </div>
+                                <label className="inline-flex h-9 shrink-0 cursor-pointer items-center rounded-[8px] border px-2.5 hover:bg-muted">
+                                  <Upload className="size-4" />
+                                  <input
+                                    type="file"
+                                    accept="image/*"
+                                    className="hidden"
+                                    onChange={(e) => {
+                                      void uploadAsset(
+                                        e.target.files?.[0],
+                                        setLogoUrl,
+                                        "logo"
+                                      )
+                                      e.target.value = ""
+                                    }}
+                                  />
+                                </label>
+                              </div>
+                            )}
                           </div>
                           <div>
                             <label className="mb-1 block text-xs font-medium">Banner</label>
-                            <div className="flex gap-2">
-                              <Input
-                                value={bannerUrl}
-                                onChange={(e) => setBannerUrl(e.target.value)}
-                                placeholder="URL ou upload"
-                              />
-                              <label className="inline-flex h-9 cursor-pointer items-center rounded-[8px] border px-2.5 hover:bg-muted">
-                                <Upload className="size-4" />
-                                <input
-                                  type="file"
-                                  accept="image/*"
-                                  className="hidden"
-                                  onChange={(e) =>
-                                    void uploadAsset(e.target.files?.[0], setBannerUrl)
-                                  }
+                            {bannerUrl && isBase64DataUri(bannerUrl) ? (
+                              <div className="flex items-center justify-between gap-2 rounded-[8px] border bg-muted/30 p-2">
+                                <div className="flex items-center gap-2">
+                                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                                  <img
+                                    src={bannerUrl}
+                                    alt="Banner"
+                                    className="h-9 w-16 rounded object-cover"
+                                  />
+                                  <span className="text-[11px] text-muted-foreground">
+                                    Base64 · {formatFileBytes(estimateBase64Bytes(bannerUrl))}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1">
+                                  <label className="inline-flex h-7 cursor-pointer items-center rounded border bg-background px-2 text-xs hover:bg-muted">
+                                    Trocar
+                                    <input
+                                      type="file"
+                                      accept="image/*"
+                                      className="hidden"
+                                      onChange={(e) => {
+                                        void uploadAsset(
+                                          e.target.files?.[0],
+                                          setBannerUrl,
+                                          "banner"
+                                        )
+                                        e.target.value = ""
+                                      }}
+                                    />
+                                  </label>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-7 px-2 text-xs text-destructive"
+                                    onClick={() => setBannerUrl("")}
+                                  >
+                                    Remover
+                                  </Button>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="flex gap-2">
+                                <Input
+                                  value={bannerUrl}
+                                  onChange={(e) => setBannerUrl(e.target.value)}
+                                  placeholder="URL ou upload"
                                 />
-                              </label>
-                            </div>
+                                <label className="inline-flex h-9 shrink-0 cursor-pointer items-center rounded-[8px] border px-2.5 hover:bg-muted">
+                                  <Upload className="size-4" />
+                                  <input
+                                    type="file"
+                                    accept="image/*"
+                                    className="hidden"
+                                    onChange={(e) => {
+                                      void uploadAsset(
+                                        e.target.files?.[0],
+                                        setBannerUrl,
+                                        "banner"
+                                      )
+                                      e.target.value = ""
+                                    }}
+                                  />
+                                </label>
+                              </div>
+                            )}
                           </div>
                         </div>
 
@@ -443,8 +584,10 @@ export default function MenuManagementPage() {
                               value={publicationStatus}
                               onValueChange={(v) => setPublicationStatus(v ?? "DRAFT")}
                             >
-                              <SelectTrigger className="w-full">
-                                <SelectValue>{publicationStatus}</SelectValue>
+                              <SelectTrigger className="w-full" disabled={!canManage}>
+                                <SelectValue>
+                                  {MENU_STATUS_LABELS[publicationStatus] || publicationStatus}
+                                </SelectValue>
                               </SelectTrigger>
                               <SelectContent>
                                 <SelectItem value="DRAFT">Rascunho</SelectItem>
@@ -471,16 +614,18 @@ export default function MenuManagementPage() {
                           >
                             Gerenciar produtos & adicionais
                           </Button>
-                          <Button
-                            size="sm"
-                            disabled={saving}
-                            onClick={() => void handleSave()}
-                          >
-                            {saving && (
-                              <Loader2 className="mr-1.5 size-4 animate-spin" />
-                            )}
-                            Salvar alterações
-                          </Button>
+                          {canManage && (
+                            <Button
+                              size="sm"
+                              disabled={saving}
+                              onClick={() => void handleSave()}
+                            >
+                              {saving && (
+                                <Loader2 className="mr-1.5 size-4 animate-spin" />
+                              )}
+                              Salvar alterações
+                            </Button>
+                          )}
                         </div>
                       </CardContent>
                     </Card>
@@ -502,10 +647,12 @@ export default function MenuManagementPage() {
                             variant="outline"
                             size="sm"
                             className="flex-1 gap-1.5"
-                            onClick={() => {
-                              void navigator.clipboard.writeText(publicUrl)
-                              toast.success("Link do E-Cardápio copiado!")
-                            }}
+                            onClick={() =>
+                              void copyToClipboardSafe(
+                                publicUrl,
+                                "Link do E-Cardápio copiado!"
+                              )
+                            }
                           >
                             <Copy className="size-3.5" />
                             Copiar link
@@ -513,7 +660,7 @@ export default function MenuManagementPage() {
                           <Button
                             size="sm"
                             className="flex-1 gap-1.5"
-                            render={<Link href={`/menu/${slug}`} target="_blank" />}
+                            render={<Link href={`/menu/${savedSlug}`} target="_blank" />}
                           >
                             <ExternalLink className="size-3.5" />
                             Visualizar
@@ -540,10 +687,9 @@ export default function MenuManagementPage() {
                       <div className="flex gap-2 print:hidden">
                         <Button
                           variant="outline"
-                          onClick={() => {
-                            void navigator.clipboard.writeText(publicUrl)
-                            toast.success("Link copiado!")
-                          }}
+                          onClick={() =>
+                            void copyToClipboardSafe(publicUrl, "Link copiado!")
+                          }
                         >
                           Copiar URL
                         </Button>
@@ -583,10 +729,11 @@ export default function MenuManagementPage() {
                   </div>
                   <div className="flex justify-center rounded-xl border bg-muted/40 p-4">
                     <iframe
+                      key={`${savedSlug}-${previewNonce}`}
                       title="Preview do E-Cardápio"
-                      src={`/menu/${slug}?preview=true`}
+                      src={`/menu/${savedSlug}?preview=true`}
                       className={`h-[700px] rounded-2xl border bg-background shadow-lg transition-all ${
-                        previewDevice === "mobile" ? "w-[390px]" : "w-full"
+                        previewDevice === "mobile" ? "w-full max-w-[390px]" : "w-full"
                       }`}
                     />
                   </div>
@@ -595,6 +742,7 @@ export default function MenuManagementPage() {
             </>
           )}
         </main>
+        </RequirePermission>
       </SidebarInset>
     </SidebarProvider>
   )

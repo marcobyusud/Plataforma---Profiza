@@ -26,6 +26,9 @@ import { ProfizaEmptyState } from "@/components/profiza/empty-state"
 import { ProfizaErrorState } from "@/components/profiza/error-state"
 import { ProfizaLoadingState } from "@/components/profiza/loading-state"
 import { ProfizaPagination } from "@/components/profiza/pagination"
+import { RequirePermission } from "@/components/profiza/require-permission"
+import { useDebounce } from "@/hooks/use-debounce"
+import { downloadAuthenticatedCsv } from "@/lib/utils/download"
 import { ProfizaConfirmationDialog } from "@/components/profiza/confirmation-dialog"
 import { printOrderTicket } from "@/components/profiza/print-ticket"
 import type { ProfizaProductItem } from "@/components/profiza/product-card"
@@ -103,6 +106,7 @@ export default function OrdersPage() {
     totalPages: 1,
   })
   const [search, setSearch] = React.useState("")
+  const debouncedSearch = useDebounce(search, 300)
   const [statusFilter, setStatusFilter] = React.useState("ALL")
   const [originFilter, setOriginFilter] = React.useState("ALL")
   const [loading, setLoading] = React.useState(true)
@@ -138,7 +142,7 @@ export default function OrdersPage() {
           status: statusFilter,
           origin: originFilter,
         })
-        if (search.trim()) sp.set("search", search.trim())
+        if (debouncedSearch.trim()) sp.set("search", debouncedSearch.trim())
 
         const data = await apiFetch<{
           items: ProfizaOrderSummary[]
@@ -159,7 +163,7 @@ export default function OrdersPage() {
         setLoading(false)
       }
     },
-    [originFilter, pagination.page, search, statusFilter]
+    [originFilter, pagination.page, debouncedSearch, statusFilter]
   )
 
   React.useEffect(() => {
@@ -170,7 +174,7 @@ export default function OrdersPage() {
     return () => {
       cancelled = true
     }
-  }, [statusFilter, originFilter, search]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [statusFilter, originFilter, debouncedSearch]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useRealtimeEvents((ev) => {
     if (ev.type.startsWith("order.") || ev.type === "payment.updated") {
@@ -180,18 +184,16 @@ export default function OrdersPage() {
 
   const openCreateDialog = async () => {
     setCreateOpen(true)
-    if (products.length === 0) {
-      try {
-        const res = await apiFetch<{ items: ProfizaProductItem[] }>(
-          "/api/products?available=true&pageSize=100"
-        )
-        setProducts(res.items)
-        if (res.items.length > 0 && draftItems.length === 0) {
-          setDraftItems([{ productId: res.items[0].id, quantity: 1, observations: "" }])
-        }
-      } catch {
-        toast.error("Não foi possível carregar o catálogo de produtos.")
+    try {
+      const res = await apiFetch<{ items: ProfizaProductItem[] }>(
+        "/api/products?available=true&pageSize=100"
+      )
+      setProducts(res.items)
+      if (res.items.length > 0 && draftItems.length === 0) {
+        setDraftItems([{ productId: res.items[0].id, quantity: 1, observations: "" }])
       }
+    } catch {
+      toast.error("Não foi possível carregar o catálogo de produtos.")
     }
   }
 
@@ -234,6 +236,9 @@ export default function OrdersPage() {
       setCustomerPhone("")
       setNotes("")
       setDiscountInput("")
+      setDeliveryStreet("")
+      setDeliveryNumber("")
+      setDeliveryNeighborhood("")
       setDraftItems(
         products[0] ? [{ productId: products[0].id, quantity: 1, observations: "" }] : []
       )
@@ -301,14 +306,27 @@ export default function OrdersPage() {
             </div>
           </div>
           <div className="flex gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => window.open("/api/reports?preset=30d&format=csv", "_blank")}
-            >
-              <Download className="size-4" />
-              <span className="hidden sm:inline">Exportar</span>
-            </Button>
+            {hasPermission("reports:export") && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  const sp = new URLSearchParams({
+                    format: "csv",
+                    status: statusFilter,
+                    origin: originFilter,
+                  })
+                  if (debouncedSearch.trim()) sp.set("search", debouncedSearch.trim())
+                  void downloadAuthenticatedCsv(
+                    `/api/orders?${sp.toString()}`,
+                    "profiza-pedidos.csv"
+                  )
+                }}
+              >
+                <Download className="size-4" />
+                <span className="hidden sm:inline">Exportar</span>
+              </Button>
+            )}
             {hasPermission("orders:create") && (
               <Button size="sm" onClick={() => void openCreateDialog()}>
                 <Plus className="size-4" />
@@ -318,6 +336,7 @@ export default function OrdersPage() {
           </div>
         </header>
 
+        <RequirePermission permission="orders:read">
         <main className="mx-auto w-full max-w-[1440px] space-y-4 p-4 sm:p-6">
           <section className="grid grid-cols-2 gap-3 lg:grid-cols-4">
             {[
@@ -452,6 +471,7 @@ export default function OrdersPage() {
             </Card>
           )}
         </main>
+        </RequirePermission>
 
         {/* Create Order Dialog */}
         <Dialog open={createOpen} onOpenChange={setCreateOpen}>
@@ -741,8 +761,26 @@ export default function OrdersPage() {
                     </div>
                   </div>
 
+                  {selectedOrder.deliveryAddress && (
+                    <div className="rounded-[8px] border p-3 text-xs">
+                      <p className="text-muted-foreground">Endereço de entrega</p>
+                      <p className="mt-0.5 font-medium">
+                        {selectedOrder.deliveryAddress.street || ""}
+                        {selectedOrder.deliveryAddress.number
+                          ? `, ${selectedOrder.deliveryAddress.number}`
+                          : ""}
+                        {selectedOrder.deliveryAddress.complement
+                          ? ` (${selectedOrder.deliveryAddress.complement})`
+                          : ""}
+                        {selectedOrder.deliveryAddress.neighborhood
+                          ? ` — ${selectedOrder.deliveryAddress.neighborhood}`
+                          : ""}
+                      </p>
+                    </div>
+                  )}
+
                   {selectedOrder.notes && (
-                    <div className="rounded-[8px] border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                    <div className="rounded-[8px] border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
                       <strong>Observação:</strong> {selectedOrder.notes}
                     </div>
                   )}
@@ -801,23 +839,24 @@ export default function OrdersPage() {
                   </div>
 
                   {/* Status transitions */}
-                  {hasPermission("orders:status") && (
+                  {(hasPermission("orders:status") || hasPermission("orders:reopen")) && (
                     <div className="space-y-2">
                       <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                         Avançar fluxo
                       </p>
                       <div className="flex flex-wrap gap-2">
-                        {(NEXT_STATUS_ACTIONS[selectedOrder.status] ?? []).map((act) => (
-                          <Button
-                            key={act.to}
-                            size="sm"
-                            onClick={() =>
-                              void handleStatusTransition(selectedOrder.id, act.to)
-                            }
-                          >
-                            {act.label}
-                          </Button>
-                        ))}
+                        {hasPermission("orders:status") &&
+                          (NEXT_STATUS_ACTIONS[selectedOrder.status] ?? []).map((act) => (
+                            <Button
+                              key={act.to}
+                              size="sm"
+                              onClick={() =>
+                                void handleStatusTransition(selectedOrder.id, act.to)
+                              }
+                            >
+                              {act.label}
+                            </Button>
+                          ))}
                         {(selectedOrder.status === "CANCELLED" ||
                           selectedOrder.status === "COMPLETED") &&
                           hasPermission("orders:reopen") && (

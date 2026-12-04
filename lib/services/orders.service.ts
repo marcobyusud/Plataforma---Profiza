@@ -414,7 +414,12 @@ export async function createOrderInTransaction(
           `Estoque insuficiente para "${product.name}". Disponível: ${product.stockQty}.`
         )
       }
-      const nextStockQty = product.stockQty - item.quantity
+      const afterStock = await tx.product.findUnique({
+        where: { id: product.id },
+        select: { stockQty: true, minStockQty: true },
+      })
+      const nextStockQty = afterStock?.stockQty ?? Math.max(0, product.stockQty - item.quantity)
+      const prevStockQty = nextStockQty + item.quantity
       if (nextStockQty <= 0) {
         await tx.product.update({
           where: { id: product.id },
@@ -435,7 +440,7 @@ export async function createOrderInTransaction(
           productId: product.id,
           type: StockMovementType.ORDER_RESERVE,
           quantityDelta: -item.quantity,
-          previousQty: product.stockQty,
+          previousQty: prevStockQty,
           newQty: nextStockQty,
           reason: `Baixa automática por pedido`,
           actorUserId: params.actorUserId ?? null,
@@ -519,7 +524,8 @@ export async function createOrderInTransaction(
   const discountCents = Math.max(0, Math.min(subtotalCents, input.discountCents ?? 0))
   const totalCents = Math.max(0, subtotalCents + deliveryFeeCents - discountCents)
 
-  // Sequential order number per tenant
+  // Serialize per-tenant sequential order numbers using transaction-scoped advisory lock
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${tenantId}))`
   const lastOrder = await tx.order.findFirst({
     where: { tenantId },
     orderBy: { orderNumber: "desc" },
@@ -673,7 +679,7 @@ export async function transitionOrderStatus(
       )
     }
 
-    // Restore stock if cancelling a non-cancelled order
+    // Restore stock atomically if cancelling a non-cancelled order
     if (
       input.toStatus === OrderStatus.CANCELLED &&
       existing.status !== OrderStatus.CANCELLED
@@ -684,10 +690,10 @@ export async function transitionOrderStatus(
           where: { id: item.productId, tenantId: actor.tenantId },
         })
         if (prod && prod.trackStock) {
-          const nextQty = prod.stockQty + item.quantity
-          await tx.product.update({
+          const updatedProd = await tx.product.update({
             where: { id: prod.id },
-            data: { stockQty: nextQty, available: nextQty > 0 },
+            data: { stockQty: { increment: item.quantity }, available: true },
+            select: { stockQty: true },
           })
           await tx.stockMovement.create({
             data: {
@@ -695,9 +701,62 @@ export async function transitionOrderStatus(
               productId: prod.id,
               type: StockMovementType.ORDER_CANCEL_RETURN,
               quantityDelta: item.quantity,
-              previousQty: prod.stockQty,
-              newQty: nextQty,
+              previousQty: updatedProd.stockQty - item.quantity,
+              newQty: updatedProd.stockQty,
               reason: `Estorno de estoque — cancelamento do pedido ${existing.code}`,
+              referenceType: "ORDER",
+              referenceId: existing.id,
+              actorUserId: actor.userId,
+            },
+          })
+        }
+      }
+    }
+
+    // Re-reserve stock atomically if reopening a CANCELLED order (prevents stock inflation!)
+    if (
+      existing.status === OrderStatus.CANCELLED &&
+      input.toStatus !== OrderStatus.CANCELLED
+    ) {
+      for (const item of existing.items) {
+        if (!item.productId) continue
+        const prod = await tx.product.findFirst({
+          where: { id: item.productId, tenantId: actor.tenantId },
+        })
+        if (prod && prod.trackStock) {
+          const reserved = await tx.product.updateMany({
+            where: {
+              id: prod.id,
+              tenantId: actor.tenantId,
+              stockQty: { gte: item.quantity },
+            },
+            data: { stockQty: { decrement: item.quantity } },
+          })
+          if (reserved.count === 0) {
+            throw new ConflictError(
+              `Estoque insuficiente para reabrir "${prod.name}" (disponível: ${prod.stockQty}).`
+            )
+          }
+          const after = await tx.product.findUnique({
+            where: { id: prod.id },
+            select: { stockQty: true },
+          })
+          const nextQty = after?.stockQty ?? 0
+          if (nextQty <= 0) {
+            await tx.product.update({
+              where: { id: prod.id },
+              data: { available: false },
+            })
+          }
+          await tx.stockMovement.create({
+            data: {
+              tenantId: actor.tenantId,
+              productId: prod.id,
+              type: StockMovementType.ORDER_RESERVE,
+              quantityDelta: -item.quantity,
+              previousQty: nextQty + item.quantity,
+              newQty: nextQty,
+              reason: `Re-reserva de estoque — reabertura do pedido ${existing.code}`,
               referenceType: "ORDER",
               referenceId: existing.id,
               actorUserId: actor.userId,
@@ -800,6 +859,29 @@ export async function updateOrderDetails(
     throw new ValidationError("Não é possível editar um pedido concluído ou cancelado.")
   }
 
+  if (
+    existing.paymentStatus === OrderPaymentStatus.PAID &&
+    (input.deliveryFeeCents !== undefined || input.discountCents !== undefined)
+  ) {
+    throw new ValidationError(
+      "Não é possível alterar taxa de entrega ou desconto de um pedido já pago."
+    )
+  }
+
+  if (input.assignedUserId) {
+    const member = await prisma.tenantMember.findFirst({
+      where: {
+        tenantId: actor.tenantId,
+        userId: input.assignedUserId,
+        active: true,
+      },
+      select: { id: true },
+    })
+    if (!member) {
+      throw new NotFoundError("Responsável selecionado não pertence a esta equipe.")
+    }
+  }
+
   const subtotalCents = decimalToCents(existing.subtotal)
   const deliveryFeeCents =
     input.deliveryFeeCents !== undefined
@@ -850,6 +932,7 @@ export async function updateOrderDetails(
 export async function deleteOrder(actor: ActorContext, orderId: string) {
   const existing = await prisma.order.findFirst({
     where: { id: orderId, tenantId: actor.tenantId, deletedAt: null },
+    include: { items: true },
   })
   if (!existing) throw new NotFoundError("Pedido não encontrado.")
   if (existing.status !== OrderStatus.CANCELLED && existing.status !== OrderStatus.NEW) {
@@ -858,9 +941,42 @@ export async function deleteOrder(actor: ActorContext, orderId: string) {
     )
   }
 
-  await prisma.order.update({
-    where: { id: existing.id },
-    data: { deletedAt: new Date() },
+  await prisma.$transaction(async (tx) => {
+    // Return reserved stock if deleting a NEW order
+    if (existing.status === OrderStatus.NEW) {
+      for (const item of existing.items) {
+        if (!item.productId) continue
+        const prod = await tx.product.findFirst({
+          where: { id: item.productId, tenantId: actor.tenantId },
+        })
+        if (prod && prod.trackStock) {
+          const updatedProd = await tx.product.update({
+            where: { id: prod.id },
+            data: { stockQty: { increment: item.quantity }, available: true },
+            select: { stockQty: true },
+          })
+          await tx.stockMovement.create({
+            data: {
+              tenantId: actor.tenantId,
+              productId: prod.id,
+              type: StockMovementType.ORDER_CANCEL_RETURN,
+              quantityDelta: item.quantity,
+              previousQty: updatedProd.stockQty - item.quantity,
+              newQty: updatedProd.stockQty,
+              reason: `Estorno de estoque — remoção do pedido ${existing.code}`,
+              referenceType: "ORDER",
+              referenceId: existing.id,
+              actorUserId: actor.userId,
+            },
+          })
+        }
+      }
+    }
+
+    await tx.order.update({
+      where: { id: existing.id },
+      data: { deletedAt: new Date() },
+    })
   })
 
   await recordAuditLog({

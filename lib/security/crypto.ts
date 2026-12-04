@@ -1,4 +1,5 @@
 import crypto from "node:crypto"
+import { getEncryptionKeyBytes } from "../env"
 
 const SCRYPT_KEYLEN = 64
 const SCRYPT_PARAMS = { N: 16384, r: 8, p: 1 }
@@ -25,6 +26,17 @@ export function sha256(value: string): string {
   return crypto.createHash("sha256").update(value).digest("hex")
 }
 
+export function timingSafeStringEqual(
+  a: string | null | undefined,
+  b: string | null | undefined
+): boolean {
+  if (!a || !b) return false
+  const bufA = Buffer.from(a, "utf8")
+  const bufB = Buffer.from(b, "utf8")
+  if (bufA.length !== bufB.length) return false
+  return crypto.timingSafeEqual(bufA, bufB)
+}
+
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString("hex")
   const derived = crypto
@@ -48,15 +60,7 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 }
 
 function getEncryptionKey(): Buffer {
-  const raw = process.env.ENCRYPTION_KEY
-  if (raw && raw.length >= 64 && /^[0-9a-fA-F]+$/.test(raw.slice(0, 64))) {
-    return Buffer.from(raw.slice(0, 64), "hex")
-  }
-  const fallbackSeed =
-    raw ||
-    process.env.SESSION_SECRET ||
-    "profiza-dev-only-encryption-key-replace-in-production"
-  return crypto.createHash("sha256").update(fallbackSeed).digest()
+  return getEncryptionKeyBytes()
 }
 
 export function encryptSecret(plaintext: string): string {

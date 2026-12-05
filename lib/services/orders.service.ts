@@ -4,15 +4,25 @@ import {
   OrderPaymentStatus,
   OrderStatus,
   PaymentMethod,
+  PaymentProvider,
+  PaymentStatus,
   Prisma,
   StockMovementType,
 } from "@prisma/client"
 import { prisma, centsToDecimal, decimalToCents, type PrismaTx } from "../prisma"
 import { ConflictError, NotFoundError, ValidationError } from "../errors"
-import { sanitizeText } from "../utils/format"
+import { generateReferenceCode } from "../security/crypto"
+import { sanitizeText, normalizePhone } from "../utils/format"
 import type { ActorContext } from "../auth/session"
 import { upsertCustomerByPhone } from "./customers.service"
 import { createNotification, recordAuditLog } from "./audit.service"
+import {
+  deductOrderIngredientsInTx,
+  formatIngredientQty,
+  getRecipesByProductIds,
+  returnOrderIngredientsInTx,
+  type DeductedIngredientInfo,
+} from "./ingredients.service"
 import { publishRealtimeEvent } from "../realtime/event-bus"
 
 // =============================================================================
@@ -111,6 +121,7 @@ export function serializeOrder(order: {
   priority: number
   confirmedAt: Date | null
   kitchenStartedAt: Date | null
+  ingredientsDeductedAt?: Date | null
   readyAt: Date | null
   completedAt: Date | null
   cancelledAt: Date | null
@@ -141,10 +152,13 @@ export function serializeOrder(order: {
   payments?: Array<{
     id: string
     method: PaymentMethod
+    provider?: string
     status: string
     amount: Prisma.Decimal
     receiptCode: string
+    confirmedVia?: string | null
     paidAt: Date | null
+    createdAt?: Date
   }>
 }) {
   return {
@@ -174,6 +188,7 @@ export function serializeOrder(order: {
     priority: order.priority,
     confirmedAt: order.confirmedAt?.toISOString() ?? null,
     kitchenStartedAt: order.kitchenStartedAt?.toISOString() ?? null,
+    ingredientsDeductedAt: order.ingredientsDeductedAt?.toISOString() ?? null,
     readyAt: order.readyAt?.toISOString() ?? null,
     completedAt: order.completedAt?.toISOString() ?? null,
     cancelledAt: order.cancelledAt?.toISOString() ?? null,
@@ -203,10 +218,13 @@ export function serializeOrder(order: {
     payments: (order.payments ?? []).map((p) => ({
       id: p.id,
       method: p.method,
+      provider: p.provider ?? "MANUAL",
       status: p.status,
       amountCents: decimalToCents(p.amount),
       receiptCode: p.receiptCode,
+      confirmedVia: p.confirmedVia ?? null,
       paidAt: p.paidAt?.toISOString() ?? null,
+      createdAt: p.createdAt?.toISOString() ?? null,
     })),
   }
 }
@@ -361,6 +379,75 @@ export async function createOrderInTransaction(
     customerId = cust.id
     customerName = cust.name
     customerPhone = cust.phone
+  }
+
+  // Persist delivery address into CustomerAddress (deduplicated) so /customers always reflects it
+  if (
+    customerId &&
+    input.deliveryAddress &&
+    typeof input.deliveryAddress.street === "string" &&
+    input.deliveryAddress.street.trim().length >= 2
+  ) {
+    const street = sanitizeText(String(input.deliveryAddress.street), 200)
+    const number = sanitizeText(String(input.deliveryAddress.number || "S/N"), 30)
+    const complement = input.deliveryAddress.complement
+      ? sanitizeText(String(input.deliveryAddress.complement), 120)
+      : null
+    const neighborhood = sanitizeText(
+      String(input.deliveryAddress.neighborhood || "Centro"),
+      120
+    )
+    const storeAddr =
+      store?.addressJson && typeof store.addressJson === "object"
+        ? (store.addressJson as Record<string, string>)
+        : {}
+    const city = sanitizeText(
+      String(input.deliveryAddress.city || storeAddr.city || ""),
+      120
+    )
+    const state = sanitizeText(
+      String(input.deliveryAddress.state || storeAddr.state || ""),
+      4
+    ).toUpperCase()
+
+    const existingAddrs = await tx.customerAddress.findMany({
+      where: { tenantId, customerId },
+    })
+    const alreadyExists = existingAddrs.some(
+      (a) =>
+        a.street.trim().toLowerCase() === street.trim().toLowerCase() &&
+        a.number.trim().toLowerCase() === number.trim().toLowerCase()
+    )
+    if (!alreadyExists) {
+      await tx.customerAddress.create({
+        data: {
+          tenantId,
+          customerId,
+          label: existingAddrs.length === 0 ? "Principal" : "Entrega",
+          street,
+          number,
+          complement,
+          neighborhood,
+          city,
+          state,
+          zipCode: input.deliveryAddress.zipCode
+            ? sanitizeText(String(input.deliveryAddress.zipCode), 20)
+            : null,
+          isDefault: existingAddrs.length === 0,
+        },
+      })
+    }
+  }
+
+  // Link any existing WhatsApp conversation matching this customer's phone
+  if (customerId && customerPhone) {
+    const normPhone = normalizePhone(customerPhone)
+    if (normPhone) {
+      await tx.whatsAppConversation.updateMany({
+        where: { tenantId, phone: normPhone, customerId: null },
+        data: { customerId },
+      })
+    }
   }
 
   // Revalidate products, variants, modifiers & deduct stock atomically!
@@ -595,6 +682,37 @@ export async function createOrderInTransaction(
     },
   })
 
+  // Auto-create linked PENDING payment so /orders and /payments stay 100% in sync from creation
+  if (totalCents > 0) {
+    const payMethod = input.paymentMethod ?? PaymentMethod.PIX
+    const feeRate =
+      payMethod === PaymentMethod.CREDIT_CARD
+        ? 0.0399
+        : payMethod === PaymentMethod.DEBIT_CARD
+          ? 0.0199
+          : payMethod === PaymentMethod.PIX
+            ? 0.0099
+            : 0
+    const feeCents = Math.round(totalCents * feeRate)
+    const initialPay = await tx.payment.create({
+      data: {
+        tenantId,
+        orderId: created.id,
+        customerId,
+        provider: PaymentProvider.MANUAL,
+        idempotencyKey: `order_initial_${created.id}`,
+        method: payMethod,
+        status: PaymentStatus.PENDING,
+        amount: centsToDecimal(totalCents),
+        feeAmount: centsToDecimal(feeCents),
+        netAmount: centsToDecimal(Math.max(0, totalCents - feeCents)),
+        receiptCode: generateReferenceCode("PAY"),
+        rawMetadataJson: { source: "AUTO_ON_ORDER_CREATE" },
+      },
+    })
+    created.payments = [initialPay]
+  }
+
   return { order: created, deduplicated: false, lowStockProducts }
 }
 
@@ -618,6 +736,16 @@ export async function createOrder(
     publishRealtimeEvent(actor.tenantId, "kitchen.updated", {
       orderId: serialized.id,
       status: serialized.status,
+    })
+    publishRealtimeEvent(actor.tenantId, "payment.updated", {
+      orderId: serialized.id,
+      status: "PENDING",
+    })
+    publishRealtimeEvent(actor.tenantId, "stock.updated", {
+      orderId: serialized.id,
+    })
+    publishRealtimeEvent(actor.tenantId, "customer.updated", {
+      customerId: serialized.customerId,
     })
 
     await createNotification({
@@ -662,7 +790,13 @@ export async function transitionOrderStatus(
     reopen?: boolean
   }
 ) {
-  const updated = await prisma.$transaction(async (tx) => {
+  const {
+    nextOrder: updated,
+    deductedIngredients,
+    lowIngredientAlerts,
+    ingredientsReturned,
+    cancelledPendingPayments,
+  } = await prisma.$transaction(async (tx) => {
     const existing = await tx.order.findFirst({
       where: { id: orderId, tenantId: actor.tenantId, deletedAt: null },
       include: { items: true },
@@ -679,7 +813,12 @@ export async function transitionOrderStatus(
       )
     }
 
-    // Restore stock atomically if cancelling a non-cancelled order
+    let deductedIngredients: DeductedIngredientInfo[] = []
+    let lowIngredientAlerts: DeductedIngredientInfo[] = []
+    let ingredientsReturned = 0
+    let cancelledPendingPayments = false
+
+    // Restore stock & cancel pending payments atomically if cancelling a non-cancelled order
     if (
       input.toStatus === OrderStatus.CANCELLED &&
       existing.status !== OrderStatus.CANCELLED
@@ -711,6 +850,30 @@ export async function transitionOrderStatus(
           })
         }
       }
+
+      // If cancelled while still in PREPARING (before READY), return kitchen ingredients
+      if (
+        existing.status === OrderStatus.PREPARING &&
+        existing.ingredientsDeductedAt
+      ) {
+        ingredientsReturned = await returnOrderIngredientsInTx(tx, {
+          tenantId: actor.tenantId,
+          orderId: existing.id,
+          orderCode: existing.code,
+          actorUserId: actor.userId,
+        })
+      }
+
+      // Cancel unpaid pending payment rows so /payments "A receber" stays synced
+      const cancelledPays = await tx.payment.updateMany({
+        where: {
+          tenantId: actor.tenantId,
+          orderId: existing.id,
+          status: { in: [PaymentStatus.PENDING, PaymentStatus.PROCESSING] },
+        },
+        data: { status: PaymentStatus.CANCELLED },
+      })
+      if (cancelledPays.count > 0) cancelledPendingPayments = true
     }
 
     // Re-reserve stock atomically if reopening a CANCELLED order (prevents stock inflation!)
@@ -766,8 +929,34 @@ export async function transitionOrderStatus(
       }
     }
 
+    // Automatic Kitchen Ingredient Deduction (Ficha Técnica / Recipe BOM)
+    // Fires atomically the moment an order enters kitchen preparation (`PREPARING`),
+    // or if an order skips directly to `READY`/`COMPLETED` without deducting yet.
+    const shouldDeductIngredients =
+      (
+        [
+          OrderStatus.PREPARING,
+          OrderStatus.READY,
+          OrderStatus.OUT_FOR_DELIVERY,
+          OrderStatus.COMPLETED,
+        ] as OrderStatus[]
+      ).includes(input.toStatus) && !existing.ingredientsDeductedAt
+
     const now = new Date()
     const timestamps: Prisma.OrderUpdateInput = {}
+    if (shouldDeductIngredients) {
+      const ingRes = await deductOrderIngredientsInTx(tx, {
+        tenantId: actor.tenantId,
+        orderId: existing.id,
+        orderCode: existing.code,
+        actorUserId: actor.userId,
+        items: existing.items,
+      })
+      deductedIngredients = ingRes.deducted
+      lowIngredientAlerts = ingRes.lowStockAlerts
+      timestamps.ingredientsDeductedAt = now
+    }
+
     if (input.toStatus === OrderStatus.CONFIRMED && !existing.confirmedAt) {
       timestamps.confirmedAt = now
     }
@@ -785,6 +974,12 @@ export async function transitionOrderStatus(
       timestamps.cancelReason = input.reason
         ? sanitizeText(input.reason, 400)
         : "Cancelado pelo operador"
+      if (ingredientsReturned > 0) {
+        timestamps.ingredientsDeductedAt = null
+      }
+      if (existing.paymentStatus === OrderPaymentStatus.PENDING) {
+        timestamps.paymentStatus = OrderPaymentStatus.CANCELLED
+      }
     }
 
     const nextOrder = await tx.order.update({
@@ -807,11 +1002,17 @@ export async function transitionOrderStatus(
         assignedUser: { select: { id: true, name: true } },
         items: true,
         statusHistory: { orderBy: { createdAt: "asc" } },
-        payments: true,
+        payments: { orderBy: { createdAt: "desc" } },
       },
     })
 
-    return nextOrder
+    return {
+      nextOrder,
+      deductedIngredients,
+      lowIngredientAlerts,
+      ingredientsReturned,
+      cancelledPendingPayments,
+    }
   })
 
   const serialized = serializeOrder(updated)
@@ -822,6 +1023,41 @@ export async function transitionOrderStatus(
     orderId: serialized.id,
     status: serialized.status,
   })
+  if (
+    deductedIngredients.length > 0 ||
+    ingredientsReturned > 0 ||
+    input.toStatus === OrderStatus.CANCELLED
+  ) {
+    publishRealtimeEvent(actor.tenantId, "stock.updated", {
+      orderId: serialized.id,
+      orderCode: serialized.code,
+      deductedCount: deductedIngredients.length,
+    })
+  }
+  if (cancelledPendingPayments || input.toStatus === OrderStatus.COMPLETED) {
+    publishRealtimeEvent(actor.tenantId, "payment.updated", {
+      orderId: serialized.id,
+    })
+  }
+  publishRealtimeEvent(actor.tenantId, "customer.updated", {
+    customerId: serialized.customerId,
+  })
+
+  for (const alert of lowIngredientAlerts) {
+    await createNotification({
+      tenantId: actor.tenantId,
+      type: "STOCK_LOW",
+      title: `Insumo em estoque baixo: ${alert.name}`,
+      body: `Após o preparo do pedido ${serialized.code}, restam ${formatIngredientQty(alert.newQty, alert.unit)} (mínimo: ${formatIngredientQty(alert.minStockQty, alert.unit)}).`,
+      link: "/products",
+    })
+    publishRealtimeEvent(actor.tenantId, "stock.low", {
+      ingredientId: alert.ingredientId,
+      name: alert.name,
+      stockQty: alert.newQty,
+      minStockQty: alert.minStockQty,
+    })
+  }
 
   await recordAuditLog({
     tenantId: actor.tenantId,
@@ -831,10 +1067,21 @@ export async function transitionOrderStatus(
     entityType: "ORDER",
     entityId: updated.id,
     ipAddress: actor.ipAddress,
-    metadata: { toStatus: input.toStatus, reason: input.reason },
+    metadata: {
+      toStatus: input.toStatus,
+      reason: input.reason,
+      deductedIngredients: deductedIngredients.map((d) => ({
+        name: d.name,
+        consumed: d.consumedQty,
+        unit: d.unit,
+      })),
+    },
   })
 
-  return serialized
+  return {
+    ...serialized,
+    deductedIngredients,
+  }
 }
 
 export async function updateOrderDetails(
@@ -1011,6 +1258,7 @@ export async function getKitchenQueue(tenantId: string) {
       include: {
         items: true,
         statusHistory: { orderBy: { createdAt: "asc" } },
+        payments: { orderBy: { createdAt: "desc" } },
       },
     }),
     prisma.order.findMany({
@@ -1024,12 +1272,44 @@ export async function getKitchenQueue(tenantId: string) {
       take: 25,
       include: {
         items: true,
+        payments: { orderBy: { createdAt: "desc" } },
       },
     }),
   ])
 
+  const allProductIds = activeOrders
+    .flatMap((o) => o.items.map((i) => i.productId))
+    .filter((id): id is string => Boolean(id))
+  const recipesByProduct = await getRecipesByProductIds(tenantId, allProductIds)
+
+  const enrichActive = activeOrders.map((order) => {
+    const agg = new Map<
+      string,
+      { ingredientId: string; name: string; unitLabel: string; quantity: number; stockQty: number }
+    >()
+    for (const item of order.items) {
+      if (!item.productId) continue
+      const recs = recipesByProduct.get(item.productId) ?? []
+      for (const r of recs) {
+        const curr = agg.get(r.ingredientId) ?? {
+          ingredientId: r.ingredientId,
+          name: r.name,
+          unitLabel: r.unitLabel,
+          quantity: 0,
+          stockQty: r.stockQty,
+        }
+        curr.quantity = Math.round((curr.quantity + r.quantity * item.quantity) * 1000) / 1000
+        agg.set(r.ingredientId, curr)
+      }
+    }
+    return {
+      ...serializeOrder(order),
+      recipeIngredients: Array.from(agg.values()),
+    }
+  })
+
   return {
-    active: activeOrders.map(serializeOrder),
+    active: enrichActive,
     history: recentCompleted.map(serializeOrder),
   }
 }

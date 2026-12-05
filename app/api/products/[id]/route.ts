@@ -33,6 +33,14 @@ const updateSchema = z.object({
     )
     .optional(),
   modifierGroupIds: z.array(z.string()).optional(),
+  recipe: z
+    .array(
+      z.object({
+        ingredientId: z.string().min(1),
+        quantity: z.number().positive().max(100_000),
+      })
+    )
+    .optional(),
 })
 
 export async function PATCH(

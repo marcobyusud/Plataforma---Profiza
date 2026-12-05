@@ -1,10 +1,15 @@
 import { CustomerSegment, Prisma } from "@prisma/client"
 import { prisma, decimalToCents, type PrismaTx } from "../prisma"
 import { decryptSecret, encryptSecret } from "../security/crypto"
-import { normalizePhone, sanitizeText } from "../utils/format"
+import {
+  formatPhoneDisplay,
+  normalizePhone,
+  sanitizeText,
+} from "../utils/format"
 import { ConflictError, NotFoundError, ValidationError } from "../errors"
 import type { ActorContext } from "../auth/session"
 import { recordAuditLog } from "./audit.service"
+import { publishRealtimeEvent } from "../realtime/event-bus"
 
 export interface ListCustomersParams {
   search?: string
@@ -56,6 +61,7 @@ export async function listCustomers(
             id: true,
             total: true,
             status: true,
+            paymentStatus: true,
             createdAt: true,
           },
           orderBy: { createdAt: "desc" },
@@ -69,6 +75,13 @@ export async function listCustomers(
 
   const items = customers.map((c) => {
     const validOrders = c.orders.filter((o) => o.status !== "CANCELLED")
+    const unpaidOrders = validOrders.filter(
+      (o) => o.paymentStatus !== "PAID" && o.paymentStatus !== "REFUNDED"
+    )
+    const pendingBalanceCents = unpaidOrders.reduce(
+      (sum, o) => sum + decimalToCents(o.total),
+      0
+    )
     const totalSpentCents = validOrders.reduce(
       (sum, o) => sum + decimalToCents(o.total),
       0
@@ -91,6 +104,8 @@ export async function listCustomers(
       isRecurring: ordersCount >= 2,
       anonymizedAt: c.anonymizedAt?.toISOString() ?? null,
       ordersCount,
+      unpaidOrdersCount: unpaidOrders.length,
+      pendingBalanceCents,
       totalSpentCents,
       avgTicketCents,
       lastOrderAt,
@@ -120,11 +135,26 @@ export async function getCustomerDetail(tenantId: string, customerId: string) {
         where: { deletedAt: null },
         orderBy: { createdAt: "desc" },
         take: 30,
-        include: { items: true },
+        include: {
+          items: true,
+          payments: { orderBy: { createdAt: "desc" } },
+        },
       },
       conversations: {
         orderBy: { lastMessageAt: "desc" },
-        take: 5,
+        take: 10,
+        include: {
+          messages: {
+            orderBy: { createdAt: "desc" },
+            take: 3,
+            select: {
+              id: true,
+              direction: true,
+              content: true,
+              createdAt: true,
+            },
+          },
+        },
       },
     },
   })
@@ -133,7 +163,114 @@ export async function getCustomerDetail(tenantId: string, customerId: string) {
     throw new NotFoundError("Cliente não encontrado.")
   }
 
+  // Auto-sync missing addresses from past orders (e.g., orders created before CustomerAddress sync)
+  let addresses = customer.addresses
+  const existingKeys = new Set(
+    addresses.map(
+      (a) => `${a.street.trim().toLowerCase()}|${a.number.trim().toLowerCase()}`
+    )
+  )
+  const newAddressesToCreate: Array<{
+    street: string
+    number: string
+    complement: string | null
+    neighborhood: string
+    city: string
+    state: string
+    zipCode: string | null
+  }> = []
+
+  for (const o of customer.orders) {
+    if (!o.deliveryAddressJson || typeof o.deliveryAddressJson !== "object") continue
+    const raw = o.deliveryAddressJson as Record<string, unknown>
+    const street = typeof raw.street === "string" ? sanitizeText(raw.street, 200) : ""
+    if (street.length < 2) continue
+    const number =
+      typeof raw.number === "string" && raw.number.trim()
+        ? sanitizeText(raw.number, 30)
+        : "S/N"
+    const key = `${street.toLowerCase()}|${number.toLowerCase()}`
+    if (existingKeys.has(key)) continue
+    existingKeys.add(key)
+    newAddressesToCreate.push({
+      street,
+      number,
+      complement:
+        typeof raw.complement === "string" && raw.complement.trim()
+          ? sanitizeText(raw.complement, 120)
+          : null,
+      neighborhood:
+        typeof raw.neighborhood === "string" && raw.neighborhood.trim()
+          ? sanitizeText(raw.neighborhood, 120)
+          : "",
+      city: typeof raw.city === "string" ? sanitizeText(raw.city, 120) : "",
+      state:
+        typeof raw.state === "string"
+          ? sanitizeText(raw.state, 4).toUpperCase()
+          : "",
+      zipCode:
+        typeof raw.zipCode === "string" && raw.zipCode.trim()
+          ? sanitizeText(raw.zipCode, 20)
+          : null,
+    })
+  }
+
+  if (newAddressesToCreate.length > 0) {
+    const createdAddrs = await Promise.all(
+      newAddressesToCreate.map((addr, idx) =>
+        prisma.customerAddress.create({
+          data: {
+            tenantId,
+            customerId: customer.id,
+            label: addresses.length === 0 && idx === 0 ? "Principal" : "Entrega",
+            ...addr,
+            isDefault: addresses.length === 0 && idx === 0,
+          },
+        })
+      )
+    )
+    addresses = [...addresses, ...createdAddrs]
+  }
+
+  // Also fetch WhatsApp conversations matching normalized phone even if not yet linked by customerId
+  let conversations = customer.conversations
+  if (customer.phoneNormalized && !customer.anonymizedAt) {
+    const phoneConvs = await prisma.whatsAppConversation.findMany({
+      where: {
+        tenantId,
+        OR: [{ customerId: customer.id }, { phone: customer.phoneNormalized }],
+      },
+      orderBy: { lastMessageAt: "desc" },
+      take: 10,
+      include: {
+        messages: {
+          orderBy: { createdAt: "desc" },
+          take: 3,
+          select: {
+            id: true,
+            direction: true,
+            content: true,
+            createdAt: true,
+          },
+        },
+      },
+    })
+    conversations = phoneConvs
+  }
+
   const validOrders = customer.orders.filter((o) => o.status !== "CANCELLED")
+  const unpaidOrders = validOrders.filter(
+    (o) => o.paymentStatus !== "PAID" && o.paymentStatus !== "REFUNDED"
+  )
+  const paidOrders = validOrders.filter((o) => o.paymentStatus === "PAID")
+  const pendingBalanceCents = unpaidOrders.reduce(
+    (sum, o) => sum + decimalToCents(o.total),
+    0
+  )
+  const paidTotalCents = paidOrders.reduce(
+    (sum, o) => sum + decimalToCents(o.total),
+    0
+  )
   const totalSpentCents = validOrders.reduce(
     (sum, o) => sum + decimalToCents(o.total),
     0
@@ -154,10 +291,19 @@ export async function getCustomerDetail(tenantId: string, customerId: string) {
     }
   }
 
+  const waDigits = customer.phoneNormalized.replace(/\D/g, "")
+
   return {
     id: customer.id,
     name: customer.name,
     phone: customer.phone,
+    phoneDisplay: customer.anonymizedAt
+      ? customer.phone
+      : formatPhoneDisplay(customer.phone),
+    whatsappDirectUrl:
+      !customer.anonymizedAt && waDigits.length >= 10
+        ? `https://wa.me/${waDigits}`
+        : null,
     email: customer.email,
     maskedCpf,
     notes: customer.notes,
@@ -169,26 +315,59 @@ export async function getCustomerDetail(tenantId: string, customerId: string) {
     lgpdConsentAt: customer.lgpdConsentAt?.toISOString() ?? null,
     anonymizedAt: customer.anonymizedAt?.toISOString() ?? null,
     ordersCount,
+    unpaidOrdersCount: unpaidOrders.length,
+    pendingBalanceCents,
+    paidTotalCents,
     totalSpentCents,
     avgTicketCents,
     lastOrderAt: customer.orders[0]?.createdAt?.toISOString() ?? null,
-    addresses: customer.addresses,
+    addresses,
     orders: customer.orders.map((o) => ({
       id: o.id,
       code: o.code,
       status: o.status,
       origin: o.origin,
+      fulfillmentType: o.fulfillmentType,
       paymentStatus: o.paymentStatus,
+      paymentMethod: o.paymentMethod,
       totalCents: decimalToCents(o.total),
+      discountCents: decimalToCents(o.discount),
+      notes: o.notes,
+      deliveryAddress:
+        o.deliveryAddressJson && typeof o.deliveryAddressJson === "object"
+          ? (o.deliveryAddressJson as Record<string, string>)
+          : null,
       itemsCount: o.items.reduce((s, i) => s + i.quantity, 0),
+      items: o.items.map((i) => ({
+        id: i.id,
+        productName: i.productNameSnapshot,
+        variantName: i.variantNameSnapshot,
+        quantity: i.quantity,
+        totalCents: decimalToCents(i.totalPrice),
+      })),
+      latestPayment: o.payments[0]
+        ? {
+            receiptCode: o.payments[0].receiptCode,
+            method: o.payments[0].method,
+            status: o.payments[0].status,
+            paidAt: o.payments[0].paidAt?.toISOString() ?? null,
+          }
+        : null,
       createdAt: o.createdAt.toISOString(),
     })),
-    conversations: customer.conversations.map((cv) => ({
+    conversations: conversations.map((cv) => ({
       id: cv.id,
       phone: cv.phone,
       status: cv.status,
+      unreadCount: cv.unreadCount,
       lastMessagePreview: cv.lastMessagePreview,
       lastMessageAt: cv.lastMessageAt.toISOString(),
+      recentMessages: cv.messages.map((m) => ({
+        id: m.id,
+        direction: m.direction,
+        content: m.content,
+        createdAt: m.createdAt.toISOString(),
+      })),
     })),
     createdAt: customer.createdAt.toISOString(),
   }
@@ -327,6 +506,10 @@ export async function createCustomer(
     include: { addresses: true },
   })
 
+  publishRealtimeEvent(actor.tenantId, "customer.updated", {
+    customerId: customer.id,
+  })
+
   await recordAuditLog({
     tenantId: actor.tenantId,
     actorUserId: actor.userId,
@@ -399,6 +582,10 @@ export async function updateCustomer(
   const updated = await prisma.customer.update({
     where: { id: existing.id },
     data,
+  })
+
+  publishRealtimeEvent(actor.tenantId, "customer.updated", {
+    customerId: existing.id,
   })
 
   await recordAuditLog({
@@ -538,6 +725,10 @@ export async function anonymizeCustomerLgpd(
         deliveryAddressJson: Prisma.JsonNull,
       },
     })
+  })
+
+  publishRealtimeEvent(actor.tenantId, "customer.updated", {
+    customerId: existing.id,
   })
 
   await recordAuditLog({

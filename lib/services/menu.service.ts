@@ -258,6 +258,11 @@ export async function updateMenuSettings(
     },
   })
 
+  publishRealtimeEvent(actor.tenantId, "menu.updated", {
+    slug: updated.slug,
+    publicationStatus: updated.publicationStatus,
+  })
+
   await recordAuditLog({
     tenantId: actor.tenantId,
     actorUserId: actor.userId,
@@ -1325,6 +1330,19 @@ export async function confirmCartToOrder(
     publishRealtimeEvent(cart.tenantId, "kitchen.updated", {
       orderId: serialized.id,
       status: serialized.status,
+    })
+    publishRealtimeEvent(cart.tenantId, "payment.updated", {
+      orderId: serialized.id,
+      status: "PENDING",
+    })
+    publishRealtimeEvent(cart.tenantId, "stock.updated", {
+      orderId: serialized.id,
+    })
+    publishRealtimeEvent(cart.tenantId, "customer.updated", {
+      customerId: serialized.customerId,
+    })
+    publishRealtimeEvent(cart.tenantId, "menu.updated", {
+      orderId: serialized.id,
     })
 
     await createNotification({

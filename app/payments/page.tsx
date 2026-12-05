@@ -24,7 +24,6 @@ import { ProfizaEmptyState } from "@/components/profiza/empty-state"
 import { ProfizaErrorState } from "@/components/profiza/error-state"
 import { ProfizaLoadingState } from "@/components/profiza/loading-state"
 import { ProfizaPagination } from "@/components/profiza/pagination"
-import { ProfizaConfirmationDialog } from "@/components/profiza/confirmation-dialog"
 import { RequirePermission } from "@/components/profiza/require-permission"
 import {
   PAYMENT_METHOD_LABELS,
@@ -141,6 +140,11 @@ export default function PaymentsPage() {
   const [refundAmount, setRefundAmount] = React.useState("")
   const [refundReason, setRefundReason] = React.useState("")
 
+  // Confirm manual payment modal (lets operator confirm exact Pix/Card/Cash method)
+  const [confirmTarget, setConfirmTarget] = React.useState<PaymentRow | null>(null)
+  const [confirmMethod, setConfirmMethod] = React.useState("PIX")
+  const [confirmNote, setConfirmNote] = React.useState("")
+
   const loadPayments = React.useCallback(
     async (page = 1) => {
       try {
@@ -180,7 +184,12 @@ export default function PaymentsPage() {
   }, [loadPayments])
 
   useRealtimeEvents((ev) => {
-    if (ev.type === "payment.updated") {
+    if (
+      ev.type === "payment.updated" ||
+      ev.type === "order.created" ||
+      ev.type === "order.updated" ||
+      ev.type === "order.status_changed"
+    ) {
       void loadPayments(pagination.page)
     }
   })
@@ -229,10 +238,29 @@ export default function PaymentsPage() {
     }
   }
 
-  const handleConfirmManual = async (paymentId: string) => {
-    await apiFetch(`/api/payments/${paymentId}/confirm`, { method: "POST" })
-    toast.success("Pagamento confirmado e pedido atualizado!")
-    await loadPayments(pagination.page)
+  const handleConfirmManual = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!confirmTarget) return
+    setSaving(true)
+    try {
+      await apiFetch(`/api/payments/${confirmTarget.id}/confirm`, {
+        method: "POST",
+        body: JSON.stringify({
+          method: confirmMethod,
+          note: confirmNote.trim() || null,
+        }),
+      })
+      toast.success(
+        `Pagamento de ${confirmTarget.orderCode} confirmado (${PAYMENT_METHOD_LABELS[confirmMethod] || confirmMethod}) — pedido atualizado para Pago!`
+      )
+      setConfirmTarget(null)
+      setConfirmNote("")
+      await loadPayments(pagination.page)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Erro ao confirmar pagamento.")
+    } finally {
+      setSaving(false)
+    }
   }
 
   const handleRefund = async (e: React.FormEvent) => {
@@ -522,22 +550,24 @@ export default function PaymentsPage() {
                                 {p.status === "PENDING" &&
                                   p.provider === "MANUAL" &&
                                   hasPermission("payments:confirm") && (
-                                    <ProfizaConfirmationDialog
-                                      trigger={
-                                        <Button
-                                          variant="outline"
-                                          size="sm"
-                                          className="h-7 gap-1 text-xs"
-                                        >
-                                          <CheckCircle2 className="size-3.5 text-emerald-600" />
-                                          Confirmar
-                                        </Button>
-                                      }
-                                      title="Confirmar pagamento manual"
-                                      description={`Confirmar o recebimento de ${formatBRL(p.amountCents)} referente ao pedido ${p.orderCode}?`}
-                                      confirmLabel="Confirmar recebimento"
-                                      onConfirm={() => handleConfirmManual(p.id)}
-                                    />
+                                    <Button
+                                      variant="outline"
+                                      size="sm"
+                                      className="h-7 gap-1 text-xs"
+                                      onClick={() => {
+                                        setConfirmTarget(p)
+                                        setConfirmMethod(
+                                          p.method === "ON_DELIVERY" ||
+                                            p.method === "ON_PICKUP"
+                                            ? "PIX"
+                                            : p.method
+                                        )
+                                        setConfirmNote("")
+                                      }}
+                                    >
+                                      <CheckCircle2 className="size-3.5 text-emerald-600" />
+                                      Confirmar
+                                    </Button>
                                   )}
                                 {(p.status === "APPROVED" ||
                                   p.status === "PARTIALLY_REFUNDED") &&
@@ -672,6 +702,72 @@ export default function PaymentsPage() {
                 <Button type="submit" disabled={saving || !selectedOrderId}>
                   {saving && <Loader2 className="mr-1.5 size-4 animate-spin" />}
                   Gerar cobrança
+                </Button>
+              </DialogFooter>
+            </form>
+          </DialogContent>
+        </Dialog>
+
+        {/* Confirm Payment Dialog */}
+        <Dialog
+          open={Boolean(confirmTarget)}
+          onOpenChange={(o) => !o && setConfirmTarget(null)}
+        >
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Confirmar recebimento</DialogTitle>
+              <DialogDescription>
+                Pedido {confirmTarget?.orderCode} ({confirmTarget?.customerName}) ·{" "}
+                {confirmTarget ? formatBRL(confirmTarget.amountCents) : ""}
+              </DialogDescription>
+            </DialogHeader>
+            <form className="space-y-3" onSubmit={handleConfirmManual}>
+              <div>
+                <label className="mb-1 block text-xs font-medium">
+                  Forma de pagamento efetiva *
+                </label>
+                <Select
+                  value={confirmMethod}
+                  onValueChange={(v) => setConfirmMethod(v ?? "PIX")}
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue>
+                      {PAYMENT_METHOD_LABELS[confirmMethod] || confirmMethod}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="PIX">Pix</SelectItem>
+                    <SelectItem value="CREDIT_CARD">Cartão de crédito</SelectItem>
+                    <SelectItem value="DEBIT_CARD">Cartão de débito</SelectItem>
+                    <SelectItem value="CASH">Dinheiro</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium">
+                  Observação / comprovante (opcional)
+                </label>
+                <Input
+                  value={confirmNote}
+                  onChange={(e) => setConfirmNote(e.target.value)}
+                  placeholder="Ex.: Pix confirmado no extrato, Maquininha débito..."
+                />
+              </div>
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setConfirmTarget(null)}
+                >
+                  Cancelar
+                </Button>
+                <Button
+                  type="submit"
+                  disabled={saving}
+                  className="bg-emerald-600 text-white hover:bg-emerald-700"
+                >
+                  {saving && <Loader2 className="mr-1.5 size-4 animate-spin" />}
+                  Confirmar e marcar como Pago
                 </Button>
               </DialogFooter>
             </form>

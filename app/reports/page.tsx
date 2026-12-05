@@ -20,6 +20,7 @@ import { ProfizaErrorState } from "@/components/profiza/error-state"
 import { RequirePermission } from "@/components/profiza/require-permission"
 import { ORIGIN_LABELS, PAYMENT_METHOD_LABELS } from "@/components/profiza/order-card"
 import { useAuth } from "@/hooks/use-auth"
+import { useRealtimeEvents } from "@/hooks/use-realtime"
 import { downloadAuthenticatedCsv } from "@/lib/utils/download"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -91,7 +92,7 @@ const BAR_COLORS = [
 ]
 
 export default function ReportsPage() {
-  const { hasPermission } = useAuth()
+  const { user, hasPermission } = useAuth()
   const [preset, setPreset] = React.useState("30d")
   const [customFrom, setCustomFrom] = React.useState("")
   const [customTo, setCustomTo] = React.useState("")
@@ -127,6 +128,19 @@ export default function ReportsPage() {
       }
     }
   }, [loadReport, preset, customFrom, customTo])
+
+  useRealtimeEvents((ev) => {
+    if (
+      ev.type.startsWith("order.") ||
+      ev.type === "payment.updated" ||
+      ev.type === "stock.updated" ||
+      ev.type === "customer.updated"
+    ) {
+      if (preset !== "custom" || (customFrom && customTo)) {
+        void loadReport()
+      }
+    }
+  }, Boolean(user))
 
   const exportCsv = () => {
     const sp = new URLSearchParams({ preset, format: "csv" })

@@ -3,11 +3,15 @@
 import * as React from "react"
 import {
   Ban,
+  Calendar,
   CheckCircle2,
+  CreditCard,
   Download,
+  ExternalLink,
   MapPin,
   MessageCircle,
   Pencil,
+  Phone,
   Plus,
   ShieldAlert,
   ShoppingBag,
@@ -17,6 +21,7 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { ORIGIN_LABELS, PAYMENT_METHOD_LABELS } from "./order-card"
 import {
   Sheet,
   SheetContent,
@@ -32,6 +37,8 @@ export interface CustomerDetailData {
   id: string
   name: string
   phone: string
+  phoneDisplay?: string
+  whatsappDirectUrl?: string | null
   email: string | null
   maskedCpf: string | null
   notes: string | null
@@ -41,6 +48,9 @@ export interface CustomerDetailData {
   isRecurring: boolean
   anonymizedAt: string | null
   ordersCount: number
+  unpaidOrdersCount?: number
+  pendingBalanceCents?: number
+  paidTotalCents?: number
   totalSpentCents: number
   avgTicketCents: number
   lastOrderAt: string | null
@@ -53,6 +63,7 @@ export interface CustomerDetailData {
     neighborhood: string
     city: string
     state: string
+    zipCode?: string | null
     isDefault: boolean
   }>
   orders: Array<{
@@ -60,17 +71,42 @@ export interface CustomerDetailData {
     code: string
     status: string
     origin: string
+    fulfillmentType?: string
     paymentStatus: string
+    paymentMethod?: string
     totalCents: number
+    discountCents?: number
+    notes?: string | null
+    deliveryAddress?: Record<string, string> | null
     itemsCount: number
+    items?: Array<{
+      id: string
+      productName: string
+      variantName: string | null
+      quantity: number
+      totalCents: number
+    }>
+    latestPayment?: {
+      receiptCode: string
+      method: string
+      status: string
+      paidAt: string | null
+    } | null
     createdAt: string
   }>
   conversations: Array<{
     id: string
     phone: string
     status: string
+    unreadCount?: number
     lastMessagePreview: string | null
     lastMessageAt: string
+    recentMessages?: Array<{
+      id: string
+      direction: string
+      content: string
+      createdAt: string
+    }>
   }>
   createdAt: string
 }
@@ -101,6 +137,7 @@ interface ProfizaCustomerDetailsProps {
     }
   ) => Promise<void>
   onToggleBlock?: (customer: CustomerDetailData) => Promise<void>
+  onPayOrder?: (orderId: string, method: string) => Promise<void>
   onExportLgpd?: (customer: CustomerDetailData) => Promise<void>
   onAnonymizeLgpd?: (customer: CustomerDetailData) => Promise<void>
 }
@@ -112,9 +149,12 @@ export function ProfizaCustomerDetails({
   onEdit,
   onAddAddress,
   onToggleBlock,
+  onPayOrder,
   onExportLgpd,
   onAnonymizeLgpd,
 }: ProfizaCustomerDetailsProps) {
+  const [payingOrderId, setPayingOrderId] = React.useState<string | null>(null)
+  const [payMethod, setPayMethod] = React.useState("PIX")
   const [addingAddr, setAddingAddr] = React.useState(false)
   const [savingAddr, setSavingAddr] = React.useState(false)
   const [addrLabel, setAddrLabel] = React.useState("Principal")
@@ -160,10 +200,17 @@ export function ProfizaCustomerDetails({
                 <div className="min-w-0 flex-1">
                   <SheetTitle className="truncate">{customer.name}</SheetTitle>
                   <SheetDescription className="truncate">
-                    {customer.phone}
+                    {customer.phoneDisplay || customer.phone}
                     {customer.email ? ` · ${customer.email}` : ""}
                     {customer.maskedCpf ? ` · CPF ${customer.maskedCpf}` : ""}
                   </SheetDescription>
+                  <p className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <Calendar className="size-3" />
+                    Cliente desde {formatDateTimeBR(customer.createdAt).split(" ")[0]}
+                    {customer.lastOrderAt
+                      ? ` · Último pedido ${formatDateTimeBR(customer.lastOrderAt)}`
+                      : ""}
+                  </p>
                 </div>
                 {onEdit && !customer.anonymizedAt && (
                   <Button
@@ -189,6 +236,14 @@ export function ProfizaCustomerDetails({
                 {customer.isBlocked && (
                   <Badge variant="destructive">Bloqueado</Badge>
                 )}
+                {(customer.pendingBalanceCents ?? 0) > 0 && (
+                  <Badge
+                    variant="outline"
+                    className="border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-300"
+                  >
+                    Devendo {formatBRL(customer.pendingBalanceCents ?? 0)}
+                  </Badge>
+                )}
                 {customer.tags.map((t) => (
                   <Badge key={t} variant="outline">
                     {t}
@@ -198,21 +253,43 @@ export function ProfizaCustomerDetails({
             </SheetHeader>
 
             <div className="space-y-5 p-4">
-              <div className="grid grid-cols-3 gap-2">
-                <div className="rounded-[8px] border p-3">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <div className="rounded-[8px] border p-2.5">
                   <p className="text-[11px] text-muted-foreground">Pedidos</p>
-                  <p className="mt-1 text-lg font-semibold">{customer.ordersCount}</p>
+                  <p className="mt-1 text-base font-semibold">{customer.ordersCount}</p>
                 </div>
-                <div className="rounded-[8px] border p-3">
+                <div className="rounded-[8px] border p-2.5">
                   <p className="text-[11px] text-muted-foreground">Total gasto</p>
-                  <p className="mt-1 text-base font-semibold">
+                  <p className="mt-1 text-sm font-semibold">
                     {formatBRL(customer.totalSpentCents)}
                   </p>
                 </div>
-                <div className="rounded-[8px] border p-3">
+                <div className="rounded-[8px] border p-2.5">
                   <p className="text-[11px] text-muted-foreground">Ticket médio</p>
-                  <p className="mt-1 text-base font-semibold">
+                  <p className="mt-1 text-sm font-semibold">
                     {formatBRL(customer.avgTicketCents)}
+                  </p>
+                </div>
+                <div
+                  className={`rounded-[8px] border p-2.5 ${
+                    (customer.pendingBalanceCents ?? 0) > 0
+                      ? "border-amber-200 bg-amber-50/70 dark:border-amber-900 dark:bg-amber-950/40"
+                      : "border-emerald-200 bg-emerald-50/60 dark:border-emerald-900 dark:bg-emerald-950/30"
+                  }`}
+                >
+                  <p className="text-[11px] text-muted-foreground">
+                    {(customer.pendingBalanceCents ?? 0) > 0 ? "Em aberto" : "Financeiro"}
+                  </p>
+                  <p
+                    className={`mt-1 text-sm font-semibold ${
+                      (customer.pendingBalanceCents ?? 0) > 0
+                        ? "text-amber-800 dark:text-amber-300"
+                        : "text-emerald-700 dark:text-emerald-300"
+                    }`}
+                  >
+                    {(customer.pendingBalanceCents ?? 0) > 0
+                      ? formatBRL(customer.pendingBalanceCents ?? 0)
+                      : "Em dia"}
                   </p>
                 </div>
               </div>
@@ -300,20 +377,114 @@ export function ProfizaCustomerDetails({
                   <p className="text-xs text-muted-foreground">Nenhum endereço cadastrado.</p>
                 ) : (
                   <div className="space-y-2">
-                    {customer.addresses.map((addr) => (
-                      <div key={addr.id} className="rounded-[8px] border p-2.5 text-xs">
-                        <p className="font-medium">
-                          {addr.label} {addr.isDefault ? "(Padrão)" : ""}
-                        </p>
-                        <p className="text-muted-foreground">
-                          {addr.street}, {addr.number}
-                          {addr.complement ? ` - ${addr.complement}` : ""} ·{" "}
-                          {addr.neighborhood}, {addr.city}/{addr.state}
-                        </p>
-                      </div>
-                    ))}
+                    {customer.addresses.map((addr) => {
+                      const locParts = [
+                        addr.neighborhood,
+                        addr.city && addr.state
+                          ? `${addr.city}/${addr.state}`
+                          : addr.city || addr.state,
+                        addr.zipCode,
+                      ].filter(Boolean)
+                      return (
+                        <div key={addr.id} className="rounded-[8px] border p-2.5 text-xs">
+                          <p className="font-medium">
+                            {addr.label} {addr.isDefault ? "(Padrão)" : ""}
+                          </p>
+                          <p className="text-muted-foreground">
+                            {addr.street}, {addr.number}
+                            {addr.complement ? ` - ${addr.complement}` : ""}
+                            {locParts.length > 0 ? ` · ${locParts.join(" · ")}` : ""}
+                          </p>
+                        </div>
+                      )
+                    })}
                   </div>
                 )}
+              </div>
+
+              {/* WhatsApp & Conversas */}
+              <div>
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <p className="flex items-center gap-1.5 text-xs font-semibold">
+                    <MessageCircle className="size-3.5 text-emerald-600" />
+                    WhatsApp & Conversas ({customer.conversations.length})
+                  </p>
+                  <div className="flex items-center gap-1">
+                    {customer.whatsappDirectUrl && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 gap-1 px-2 text-[11px] text-emerald-700 hover:text-emerald-800 dark:text-emerald-400"
+                        render={
+                          <a
+                            href={customer.whatsappDirectUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          />
+                        }
+                      >
+                        <ExternalLink className="size-3" />
+                        wa.me
+                      </Button>
+                    )}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 gap-1 px-2 text-[11px]"
+                      render={
+                        <Link
+                          href={`/whatsapp?phone=${encodeURIComponent(customer.phone)}`}
+                        />
+                      }
+                    >
+                      Abrir Inbox
+                    </Button>
+                  </div>
+                </div>
+                <div className="rounded-[8px] border bg-muted/20 p-2.5 text-xs">
+                  <p className="flex items-center gap-1.5 font-medium">
+                    <Phone className="size-3 text-muted-foreground" />
+                    {customer.phoneDisplay || customer.phone}
+                  </p>
+                  {customer.conversations.length === 0 ? (
+                    <p className="mt-1 text-[11px] text-muted-foreground">
+                      Nenhuma conversa registrada no Inbox ainda. Clique em &ldquo;Abrir Inbox&rdquo; ou &ldquo;wa.me&rdquo; para iniciar atendimento.
+                    </p>
+                  ) : (
+                    <div className="mt-2 space-y-2 border-t pt-2">
+                      {customer.conversations.slice(0, 3).map((cv) => (
+                        <Link
+                          key={cv.id}
+                          href={`/whatsapp?phone=${encodeURIComponent(cv.phone)}`}
+                          className="block rounded border bg-background p-2 transition-colors hover:border-primary/40"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium">
+                              {cv.status === "ARCHIVED"
+                                ? "Conversa arquivada"
+                                : "Conversa ativa"}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              {(cv.unreadCount ?? 0) > 0 && (
+                                <Badge className="h-4 px-1 text-[9px]">
+                                  {cv.unreadCount} novas
+                                </Badge>
+                              )}
+                              <span className="text-[10px] text-muted-foreground">
+                                {formatDateTimeBR(cv.lastMessageAt)}
+                              </span>
+                            </div>
+                          </div>
+                          {cv.lastMessagePreview && (
+                            <p className="mt-1 line-clamp-2 text-[11px] text-muted-foreground">
+                              {cv.lastMessagePreview}
+                            </p>
+                          )}
+                        </Link>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div>
@@ -325,26 +496,126 @@ export function ProfizaCustomerDetails({
                   <p className="text-xs text-muted-foreground">Nenhum pedido realizado ainda.</p>
                 ) : (
                   <div className="space-y-2">
-                    {customer.orders.slice(0, 8).map((o) => (
-                      <div
-                        key={o.id}
-                        className="flex items-center justify-between rounded-[8px] border p-2.5 text-xs"
-                      >
-                        <div>
-                          <p className="font-semibold">{o.code}</p>
-                          <p className="text-[11px] text-muted-foreground">
-                            {formatDateTimeBR(o.createdAt)} · {o.itemsCount} itens
-                          </p>
+                    {customer.orders.slice(0, 10).map((o) => {
+                      const isUnpaid =
+                        o.status !== "CANCELLED" &&
+                        o.paymentStatus !== "PAID" &&
+                        o.paymentStatus !== "REFUNDED"
+                      return (
+                        <div
+                          key={o.id}
+                          className="space-y-2 rounded-[8px] border p-2.5 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div>
+                              <p className="font-semibold">
+                                {o.code}{" "}
+                                <span className="font-normal text-muted-foreground">
+                                  · {ORIGIN_LABELS[o.origin] || o.origin}
+                                  {o.fulfillmentType === "PICKUP"
+                                    ? " · Retirada"
+                                    : " · Entrega"}
+                                </span>
+                              </p>
+                              <p className="text-[11px] text-muted-foreground">
+                                {formatDateTimeBR(o.createdAt)} · {o.itemsCount}{" "}
+                                {o.itemsCount === 1 ? "item" : "itens"}
+                                {o.paymentMethod
+                                  ? ` · ${PAYMENT_METHOD_LABELS[o.paymentMethod] || o.paymentMethod}`
+                                  : ""}
+                              </p>
+                            </div>
+                            <div className="text-right">
+                              <p className="font-semibold">{formatBRL(o.totalCents)}</p>
+                              <div className="mt-1 flex flex-wrap justify-end gap-1">
+                                <ProfizaStatusBadge
+                                  status={o.status}
+                                  className="px-1.5 py-0 text-[10px]"
+                                />
+                                <ProfizaStatusBadge
+                                  status={o.paymentStatus}
+                                  className="px-1.5 py-0 text-[10px]"
+                                />
+                              </div>
+                            </div>
+                          </div>
+                          {o.items && o.items.length > 0 && (
+                            <div className="rounded bg-muted/40 px-2 py-1.5 text-[11px] text-muted-foreground">
+                              {o.items
+                                .map(
+                                  (it) =>
+                                    `${it.quantity}x ${it.productName}${
+                                      it.variantName ? ` (${it.variantName})` : ""
+                                    }`
+                                )
+                                .join(" · ")}
+                            </div>
+                          )}
+                          {o.deliveryAddress?.street && (
+                            <p className="text-[11px] text-muted-foreground">
+                              <span className="font-medium text-foreground">Entrega:</span>{" "}
+                              {o.deliveryAddress.street}
+                              {o.deliveryAddress.number ? `, ${o.deliveryAddress.number}` : ""}
+                              {o.deliveryAddress.neighborhood
+                                ? ` — ${o.deliveryAddress.neighborhood}`
+                                : ""}
+                            </p>
+                          )}
+                          {o.latestPayment && (
+                            <p className="text-[10px] text-muted-foreground">
+                              Recibo {o.latestPayment.receiptCode}
+                              {o.latestPayment.paidAt
+                                ? ` · Pago em ${formatDateTimeBR(o.latestPayment.paidAt)}`
+                                : " · Aguardando pagamento"}
+                            </p>
+                          )}
+                          {isUnpaid && onPayOrder && (
+                            <div className="flex flex-wrap items-center justify-between gap-1.5 border-t pt-2">
+                              <div className="flex items-center gap-1">
+                                {(["PIX", "CREDIT_CARD", "DEBIT_CARD", "CASH"] as const).map(
+                                  (m) => (
+                                    <button
+                                      key={m}
+                                      type="button"
+                                      onClick={() => setPayMethod(m)}
+                                      className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                                        payMethod === m
+                                          ? "border-primary bg-primary/10 font-semibold text-primary"
+                                          : "text-muted-foreground hover:bg-muted"
+                                      }`}
+                                    >
+                                      {m === "PIX"
+                                        ? "Pix"
+                                        : m === "CREDIT_CARD"
+                                          ? "Crédito"
+                                          : m === "DEBIT_CARD"
+                                            ? "Débito"
+                                            : "Dinheiro"}
+                                    </button>
+                                  )
+                                )}
+                              </div>
+                              <Button
+                                size="sm"
+                                className="h-6 gap-1 bg-emerald-600 px-2 text-[10px] text-white hover:bg-emerald-700"
+                                disabled={payingOrderId === o.id}
+                                onClick={async () => {
+                                  setPayingOrderId(o.id)
+                                  try {
+                                    await onPayOrder(o.id, payMethod)
+                                  } finally {
+                                    setPayingOrderId(null)
+                                  }
+                                }}
+                              >
+                                <CreditCard className="size-3" />
+                                {payingOrderId === o.id ? "Salvando..." : "Receber"}
+                              </Button>
+                            </div>
+                          )}
                         </div>
-                        <div className="text-right">
-                          <p className="font-semibold">{formatBRL(o.totalCents)}</p>
-                          <ProfizaStatusBadge
-                            status={o.status}
-                            className="mt-1 px-1.5 py-0 text-[10px]"
-                          />
-                        </div>
-                      </div>
-                    ))}
+                      )
+                    })}
                   </div>
                 )}
               </div>

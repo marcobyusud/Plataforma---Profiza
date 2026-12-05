@@ -2,6 +2,9 @@
 
 import * as React from "react"
 import {
+  CheckCircle2,
+  ChefHat,
+  CreditCard,
   Download,
   Filter,
   Loader2,
@@ -114,6 +117,9 @@ export default function OrdersPage() {
 
   const [selectedOrder, setSelectedOrder] =
     React.useState<ProfizaOrderSummary | null>(null)
+  const [payingOrder, setPayingOrder] = React.useState(false)
+  const [payMethodChoice, setPayMethodChoice] = React.useState("PIX")
+  const [payNote, setPayNote] = React.useState("")
   const [createOpen, setCreateOpen] = React.useState(false)
   const [products, setProducts] = React.useState<ProfizaProductItem[]>([])
   const [saving, setSaving] = React.useState(false)
@@ -176,11 +182,68 @@ export default function OrdersPage() {
     }
   }, [statusFilter, originFilter, debouncedSearch]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  const refreshSelectedOrder = React.useCallback(async (orderId: string) => {
+    try {
+      const res = await apiFetch<{ order: ProfizaOrderSummary }>(
+        `/api/orders/${orderId}`
+      )
+      setSelectedOrder((curr) => (curr?.id === orderId ? res.order : curr))
+    } catch {
+      // ignore if deleted or unavailable
+    }
+  }, [])
+
   useRealtimeEvents((ev) => {
-    if (ev.type.startsWith("order.") || ev.type === "payment.updated") {
+    if (
+      ev.type.startsWith("order.") ||
+      ev.type === "payment.updated" ||
+      ev.type === "kitchen.updated"
+    ) {
       void loadOrders(pagination.page)
+      if (selectedOrder) {
+        void refreshSelectedOrder(selectedOrder.id)
+      }
     }
   }, Boolean(user))
+
+  const openOrderDetails = React.useCallback((order: ProfizaOrderSummary) => {
+    setSelectedOrder(order)
+    const normalized =
+      order.paymentMethod === "ON_DELIVERY" ||
+      order.paymentMethod === "ON_PICKUP"
+        ? "PIX"
+        : order.paymentMethod
+    setPayMethodChoice(normalized)
+    setPayNote("")
+  }, [])
+
+  const handlePayOrder = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!selectedOrder) return
+    setPayingOrder(true)
+    try {
+      const res = await apiFetch<{ order: ProfizaOrderSummary }>(
+        `/api/orders/${selectedOrder.id}/pay`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            method: payMethodChoice,
+            note: payNote.trim() || null,
+          }),
+        }
+      )
+      toast.success(
+        `Pagamento de ${selectedOrder.code} registrado (${PAYMENT_METHOD_LABELS[payMethodChoice] || payMethodChoice})!`
+      )
+      setSelectedOrder(res.order)
+      setPayNote("")
+      await loadOrders(pagination.page)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Erro ao registrar pagamento.")
+    } finally {
+      setPayingOrder(false)
+    }
+  }
 
   const openCreateDialog = async () => {
     setCreateOpen(true)
@@ -256,19 +319,25 @@ export default function OrdersPage() {
     opts?: { reason?: string; reopen?: boolean }
   ) => {
     try {
-      const res = await apiFetch<{ order: ProfizaOrderSummary }>(
-        `/api/orders/${orderId}/status`,
-        {
-          method: "PATCH",
-          body: JSON.stringify({
-            toStatus,
-            reason: opts?.reason || null,
-            reopen: opts?.reopen || false,
-          }),
+      const res = await apiFetch<{
+        order: ProfizaOrderSummary & {
+          deductedIngredients?: Array<{ name: string; consumedQty: number; unit: string }>
         }
-      )
+      }>(`/api/orders/${orderId}/status`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          toStatus,
+          reason: opts?.reason || null,
+          reopen: opts?.reopen || false,
+        }),
+      })
       setSelectedOrder(res.order)
-      toast.success(`Status atualizado para ${STATUS_LABELS[toStatus] || toStatus}.`)
+      const deducted = res.order.deductedIngredients?.length ?? 0
+      toast.success(
+        deducted > 0
+          ? `Pedido em preparo · ${deducted} insumos baixados do estoque!`
+          : `Status atualizado para ${STATUS_LABELS[toStatus] || toStatus}.`
+      )
       await loadOrders(pagination.page)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Transição não permitida.")
@@ -290,6 +359,9 @@ export default function OrdersPage() {
     const p = products.find((pr) => pr.id === item.productId)
     return sum + (p ? p.effectivePriceCents * item.quantity : 0)
   }, 0)
+  const rawDiscountCents = parseBRLToCents(discountInput)
+  const draftDiscountCents = Math.min(draftSubtotal, rawDiscountCents)
+  const draftTotal = Math.max(0, draftSubtotal - draftDiscountCents)
 
   return (
     <SidebarProvider>
@@ -441,7 +513,7 @@ export default function OrdersPage() {
                     <div className="hidden md:block">
                       <ProfizaOrderTable
                         orders={orders}
-                        onSelect={setSelectedOrder}
+                        onSelect={openOrderDetails}
                         onPrint={(o) =>
                           printOrderTicket(o, "kitchen", user?.tenantName)
                         }
@@ -452,7 +524,7 @@ export default function OrdersPage() {
                         <ProfizaOrderCard
                           key={order.id}
                           order={order}
-                          onSelect={setSelectedOrder}
+                          onSelect={openOrderDetails}
                           onPrint={(o) =>
                             printOrderTicket(o, "kitchen", user?.tenantName)
                           }
@@ -675,18 +747,45 @@ export default function OrdersPage() {
                 ))}
               </div>
 
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid items-end gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-xs font-medium">Desconto (R$)</label>
                   <Input
                     value={discountInput}
                     onChange={(e) => setDiscountInput(e.target.value)}
                     placeholder="0,00"
+                    inputMode="decimal"
                   />
+                  {rawDiscountCents > draftSubtotal && draftSubtotal > 0 && (
+                    <p className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">
+                      Desconto limitado ao valor do subtotal ({formatBRL(draftSubtotal)}).
+                    </p>
+                  )}
                 </div>
-                <div className="flex flex-col justify-end text-right">
-                  <p className="text-xs text-muted-foreground">Subtotal estimado</p>
-                  <p className="text-lg font-semibold">{formatBRL(draftSubtotal)}</p>
+                <div className="flex flex-col justify-end rounded-[8px] border bg-muted/30 px-3 py-2 text-right">
+                  {draftDiscountCents > 0 && (
+                    <div className="mb-1 space-y-0.5 border-b pb-1 text-[11px]">
+                      <div className="flex justify-between text-muted-foreground">
+                        <span>Subtotal</span>
+                        <span className="line-through">{formatBRL(draftSubtotal)}</span>
+                      </div>
+                      <div className="flex justify-between font-medium text-emerald-600 dark:text-emerald-400">
+                        <span>Desconto</span>
+                        <span>-{formatBRL(draftDiscountCents)}</span>
+                      </div>
+                    </div>
+                  )}
+                  <p className="text-[11px] text-muted-foreground">
+                    {draftDiscountCents > 0 ? "Total com desconto" : "Total estimado"}
+                  </p>
+                  <p className="text-lg font-semibold leading-tight">
+                    {formatBRL(draftTotal)}
+                  </p>
+                  {fulfillmentType === "DELIVERY" && (
+                    <p className="mt-0.5 text-[10px] text-muted-foreground">
+                      + taxa de entrega da unidade
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -754,12 +853,95 @@ export default function OrdersPage() {
                         {PAYMENT_METHOD_LABELS[selectedOrder.paymentMethod] ??
                           selectedOrder.paymentMethod}
                       </p>
-                      <ProfizaStatusBadge
-                        status={selectedOrder.paymentStatus}
-                        className="mt-1 px-1.5 py-0 text-[10px]"
-                      />
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                        <ProfizaStatusBadge
+                          status={selectedOrder.paymentStatus}
+                          className="px-1.5 py-0 text-[10px]"
+                        />
+                        {selectedOrder.paymentStatus === "PENDING" &&
+                          selectedOrder.status !== "CANCELLED" && (
+                            <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                              (Devendo)
+                            </span>
+                          )}
+                      </div>
+                      {selectedOrder.payments?.[0] && (
+                        <p className="mt-1 text-[10px] text-muted-foreground">
+                          Recibo {selectedOrder.payments[0].receiptCode}
+                          {selectedOrder.payments[0].paidAt
+                            ? ` · Pago em ${formatDateTimeBR(selectedOrder.payments[0].paidAt)}`
+                            : ""}
+                        </p>
+                      )}
                     </div>
                   </div>
+
+                  {selectedOrder.ingredientsDeductedAt && (
+                    <div className="flex items-center gap-2 rounded-[8px] border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">
+                      <ChefHat className="size-4 shrink-0" />
+                      <span>
+                        Insumos da cozinha baixados do estoque em{" "}
+                        {formatDateTimeBR(selectedOrder.ingredientsDeductedAt)}
+                      </span>
+                    </div>
+                  )}
+
+                  {selectedOrder.paymentStatus !== "PAID" &&
+                    selectedOrder.status !== "CANCELLED" &&
+                    hasPermission("payments:confirm") && (
+                      <form
+                        onSubmit={handlePayOrder}
+                        className="space-y-2.5 rounded-[8px] border border-amber-200 bg-amber-50/50 p-3 dark:border-amber-900/70 dark:bg-amber-950/30"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="flex items-center gap-1.5 text-xs font-semibold text-amber-900 dark:text-amber-200">
+                            <CreditCard className="size-3.5" />
+                            Registrar pagamento recebido
+                          </p>
+                          <span className="text-xs font-bold">
+                            {formatBRL(selectedOrder.totalCents)}
+                          </span>
+                        </div>
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <Select
+                            value={payMethodChoice}
+                            onValueChange={(v) => setPayMethodChoice(v ?? "PIX")}
+                          >
+                            <SelectTrigger className="h-8 bg-background text-xs">
+                              <SelectValue>
+                                {PAYMENT_METHOD_LABELS[payMethodChoice] ||
+                                  payMethodChoice}
+                              </SelectValue>
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="PIX">Pix</SelectItem>
+                              <SelectItem value="CREDIT_CARD">Cartão de crédito</SelectItem>
+                              <SelectItem value="DEBIT_CARD">Cartão de débito</SelectItem>
+                              <SelectItem value="CASH">Dinheiro</SelectItem>
+                            </SelectContent>
+                          </Select>
+                          <Input
+                            value={payNote}
+                            onChange={(e) => setPayNote(e.target.value)}
+                            placeholder="Obs. (ex.: Maquininha, Pix)"
+                            className="h-8 bg-background text-xs"
+                          />
+                        </div>
+                        <Button
+                          type="submit"
+                          size="sm"
+                          disabled={payingOrder}
+                          className="h-8 w-full gap-1.5 bg-emerald-600 text-xs text-white hover:bg-emerald-700"
+                        >
+                          {payingOrder ? (
+                            <Loader2 className="size-3.5 animate-spin" />
+                          ) : (
+                            <CheckCircle2 className="size-3.5" />
+                          )}
+                          Confirmar pagamento (Devendo → Pago)
+                        </Button>
+                      </form>
+                    )}
 
                   {selectedOrder.deliveryAddress && (
                     <div className="rounded-[8px] border p-3 text-xs">

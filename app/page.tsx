@@ -129,7 +129,15 @@ export default function Home() {
   }, [loadData])
 
   useRealtimeEvents((ev) => {
-    if (ev.type.startsWith("order.") || ev.type === "payment.updated") {
+    if (
+      ev.type.startsWith("order.") ||
+      ev.type === "payment.updated" ||
+      ev.type === "kitchen.updated" ||
+      ev.type === "stock.updated" ||
+      ev.type === "stock.low" ||
+      ev.type === "customer.updated" ||
+      ev.type === "whatsapp.message"
+    ) {
       void loadData()
     }
   }, Boolean(user))

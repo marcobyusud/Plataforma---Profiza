@@ -66,7 +66,11 @@ const REALTIME_EVENT_TYPES = [
   "whatsapp.message",
   "whatsapp.conversation_updated",
   "payment.updated",
+  "stock.updated",
   "stock.low",
+  "catalog.updated",
+  "customer.updated",
+  "menu.updated",
   "notification.created",
 ]
 

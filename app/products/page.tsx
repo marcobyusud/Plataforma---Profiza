@@ -3,6 +3,7 @@
 import * as React from "react"
 import {
   Boxes,
+  ChefHat,
   FolderPlus,
   Layers,
   Loader2,
@@ -63,6 +64,7 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { useAuth } from "@/hooks/use-auth"
+import { useRealtimeEvents } from "@/hooks/use-realtime"
 import { apiFetch } from "@/lib/api-client"
 import { compressImageBeforeUpload } from "@/lib/utils/client-compress"
 import {
@@ -114,21 +116,65 @@ interface StockMoveItem {
   actor: { name: string } | null
 }
 
+interface IngredientItem {
+  id: string
+  name: string
+  sku: string | null
+  unit: string
+  unitLabel: string
+  stockQty: number
+  minStockQty: number
+  costPerUnit: number
+  stockStatus: "ACTIVE" | "LOW_STOCK" | "OUT_OF_STOCK"
+  productsCount: number
+  linkedProducts: Array<{ productId: string; productName: string; quantity: number }>
+}
+
+interface IngredientMoveItem {
+  id: string
+  type: string
+  quantityDelta: number
+  previousQty: number
+  newQty: number
+  reason: string | null
+  orderCode: string | null
+  createdAt: string
+  ingredient: { id: string; name: string; unit: string; unitLabel: string }
+  actor: { name: string } | null
+}
+
 const STOCK_MOVE_LABELS: Record<string, string> = {
   IN: "Entrada",
   OUT: "Saída",
   ADJUSTMENT: "Ajuste",
+  ORDER_RESERVE: "Reserva de pedido",
   ORDER_DEDUCTION: "Baixa de pedido",
+  ORDER_CANCEL_RETURN: "Estorno de pedido",
   ORDER_RETURN: "Estorno de pedido",
+  KITCHEN_USAGE: "Uso na cozinha",
+  KITCHEN_RETURN: "Estorno da cozinha",
 }
 
+const INGREDIENT_UNITS: Array<{ value: string; label: string }> = [
+  { value: "UN", label: "Unidade (un)" },
+  { value: "G", label: "Gramas (g)" },
+  { value: "KG", label: "Quilogramas (kg)" },
+  { value: "ML", label: "Mililitros (ml)" },
+  { value: "L", label: "Litros (L)" },
+  { value: "SLICE", label: "Fatias (fatia)" },
+  { value: "PORTION", label: "Porções (porção)" },
+]
+
 export default function ProductsPage() {
-  const { hasPermission } = useAuth()
+  const { user, hasPermission } = useAuth()
   const [products, setProducts] = React.useState<ProfizaProductItem[]>([])
   const [categories, setCategories] = React.useState<CategoryItem[]>([])
   const [modifierGroups, setModifierGroups] = React.useState<ModifierGroupItem[]>([])
   const [combos, setCombos] = React.useState<ComboItem[]>([])
   const [stockMoves, setStockMoves] = React.useState<StockMoveItem[]>([])
+  const [ingredients, setIngredients] = React.useState<IngredientItem[]>([])
+  const [ingredientMoves, setIngredientMoves] = React.useState<IngredientMoveItem[]>([])
+  const [movesView, setMovesView] = React.useState<"ingredients" | "products">("ingredients")
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState<string | null>(null)
 
@@ -154,8 +200,26 @@ export default function ProductsPage() {
   const [pFeatured, setPFeatured] = React.useState(false)
   const [pTrackStock, setPTrackStock] = React.useState(true)
   const [pModGroups, setPModGroups] = React.useState<string[]>([])
+  const [pRecipe, setPRecipe] = React.useState<
+    Array<{ ingredientId: string; quantity: string }>
+  >([])
   const [uploadingImg, setUploadingImg] = React.useState(false)
   const [saving, setSaving] = React.useState(false)
+
+  // Ingredient CRUD modal
+  const [ingDialogOpen, setIngDialogOpen] = React.useState(false)
+  const [editingIngredient, setEditingIngredient] = React.useState<IngredientItem | null>(null)
+  const [ingName, setIngName] = React.useState("")
+  const [ingSku, setIngSku] = React.useState("")
+  const [ingUnit, setIngUnit] = React.useState("UN")
+  const [ingStockQty, setIngStockQty] = React.useState("50")
+  const [ingMinStock, setIngMinStock] = React.useState("10")
+
+  // Ingredient stock movement modal
+  const [ingStockTarget, setIngStockTarget] = React.useState<IngredientItem | null>(null)
+  const [ingMoveType, setIngMoveType] = React.useState<"IN" | "OUT" | "ADJUSTMENT">("IN")
+  const [ingMoveQty, setIngMoveQty] = React.useState("10")
+  const [ingMoveReason, setIngMoveReason] = React.useState("")
 
   // Stock modal
   const [stockTarget, setStockTarget] = React.useState<ProfizaProductItem | null>(null)
@@ -192,12 +256,14 @@ export default function ProductsPage() {
       if (categoryFilter !== "all") sp.set("categoryId", categoryFilter)
       if (lowStockOnly) sp.set("lowStock", "true")
 
-      const [pRes, cRes, mRes, cbRes, sRes] = await Promise.all([
+      const [pRes, cRes, mRes, cbRes, sRes, ingRes, ingMvRes] = await Promise.all([
         apiFetch<{ items: ProfizaProductItem[] }>(`/api/products?${sp.toString()}`),
         apiFetch<{ items: CategoryItem[] }>("/api/categories"),
         apiFetch<{ items: ModifierGroupItem[] }>("/api/modifiers"),
         apiFetch<{ items: ComboItem[] }>("/api/combos"),
         apiFetch<{ items: StockMoveItem[] }>("/api/products/all/stock"),
+        apiFetch<{ items: IngredientItem[] }>("/api/ingredients"),
+        apiFetch<{ items: IngredientMoveItem[] }>("/api/ingredients/all/stock"),
       ])
       setError(null)
       setProducts(pRes.items)
@@ -205,6 +271,8 @@ export default function ProductsPage() {
       setModifierGroups(mRes.items)
       setCombos(cbRes.items)
       setStockMoves(sRes.items)
+      setIngredients(ingRes.items)
+      setIngredientMoves(ingMvRes.items)
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erro ao carregar catálogo.")
     } finally {
@@ -222,6 +290,20 @@ export default function ProductsPage() {
     }
   }, [loadAll])
 
+  // Real-time sync: immediately reflects stock deductions from orders & kitchen preparation
+  useRealtimeEvents((ev) => {
+    if (
+      ev.type === "stock.updated" ||
+      ev.type === "stock.low" ||
+      ev.type === "catalog.updated" ||
+      ev.type === "order.created" ||
+      ev.type === "order.status_changed" ||
+      ev.type === "kitchen.updated"
+    ) {
+      void loadAll()
+    }
+  }, Boolean(user))
+
   const openNewProduct = () => {
     setEditingProduct(null)
     setPName("")
@@ -237,6 +319,7 @@ export default function ProductsPage() {
     setPFeatured(false)
     setPTrackStock(true)
     setPModGroups([])
+    setPRecipe([])
     setProdDialogOpen(true)
   }
 
@@ -259,7 +342,96 @@ export default function ProductsPage() {
     setPFeatured(p.featured)
     setPTrackStock(p.trackStock)
     setPModGroups(p.modifierGroups.map((m) => m.id))
+    setPRecipe(
+      (p.recipe ?? []).map((r) => ({
+        ingredientId: r.ingredientId,
+        quantity: String(r.quantity),
+      }))
+    )
     setProdDialogOpen(true)
+  }
+
+  const openNewIngredient = () => {
+    setEditingIngredient(null)
+    setIngName("")
+    setIngSku("")
+    setIngUnit("UN")
+    setIngStockQty("50")
+    setIngMinStock("10")
+    setIngDialogOpen(true)
+  }
+
+  const openEditIngredient = (ing: IngredientItem) => {
+    setEditingIngredient(ing)
+    setIngName(ing.name)
+    setIngSku(ing.sku || "")
+    setIngUnit(ing.unit)
+    setIngStockQty(String(ing.stockQty))
+    setIngMinStock(String(ing.minStockQty))
+    setIngDialogOpen(true)
+  }
+
+  const handleSaveIngredient = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setSaving(true)
+    try {
+      const payload = {
+        name: ingName,
+        sku: ingSku || null,
+        unit: ingUnit,
+        ...(editingIngredient ? {} : { stockQty: Number(ingStockQty.replace(",", ".") || 0) }),
+        minStockQty: Number(ingMinStock.replace(",", ".") || 5),
+      }
+      if (editingIngredient) {
+        await apiFetch(`/api/ingredients/${editingIngredient.id}`, {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        })
+        toast.success("Insumo atualizado!")
+      } else {
+        await apiFetch("/api/ingredients", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        })
+        toast.success("Insumo cadastrado no estoque!")
+      }
+      setIngDialogOpen(false)
+      await loadAll()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Erro ao salvar insumo.")
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleDeleteIngredient = async (ing: IngredientItem) => {
+    await apiFetch(`/api/ingredients/${ing.id}`, { method: "DELETE" })
+    toast.success(`Insumo "${ing.name}" removido.`)
+    await loadAll()
+  }
+
+  const handleIngredientStockSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!ingStockTarget) return
+    setSaving(true)
+    try {
+      await apiFetch(`/api/ingredients/${ingStockTarget.id}/stock`, {
+        method: "POST",
+        body: JSON.stringify({
+          type: ingMoveType,
+          quantity: Number(ingMoveQty.replace(",", ".")),
+          reason: ingMoveReason || "Ajuste manual de estoque de insumo",
+        }),
+      })
+      toast.success(`Estoque de "${ingStockTarget.name}" atualizado!`)
+      setIngStockTarget(null)
+      setIngMoveReason("")
+      await loadAll()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Erro ao movimentar insumo.")
+    } finally {
+      setSaving(false)
+    }
   }
 
   const handleImageUpload = async (file: File | undefined) => {
@@ -319,6 +491,12 @@ export default function ProductsPage() {
         minStockQty: Number(pMinStock || 5),
         featured: pFeatured,
         modifierGroupIds: pModGroups,
+        recipe: pRecipe
+          .filter((r) => r.ingredientId && Number(r.quantity.replace(",", ".")) > 0)
+          .map((r) => ({
+            ingredientId: r.ingredientId,
+            quantity: Number(r.quantity.replace(",", ".")),
+          })),
       }
 
       if (editingProduct) {
@@ -532,6 +710,10 @@ export default function ProductsPage() {
                   <Package className="size-3.5" />
                   Produtos ({products.length})
                 </TabsTrigger>
+                <TabsTrigger value="ingredients" className="gap-1.5">
+                  <ChefHat className="size-3.5" />
+                  Insumos / Cozinha ({ingredients.length})
+                </TabsTrigger>
                 <TabsTrigger value="categories" className="gap-1.5">
                   <Layers className="size-3.5" />
                   Categorias ({categories.length})
@@ -647,6 +829,145 @@ export default function ProductsPage() {
                       />
                     ))}
                   </section>
+                )}
+              </TabsContent>
+
+              <TabsContent value="ingredients" className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs text-muted-foreground">
+                    Os insumos vinculados na ficha técnica dos produtos são descontados automaticamente assim que a cozinha inicia o preparo.
+                  </p>
+                  {hasPermission("products:write") && (
+                    <Button size="sm" onClick={openNewIngredient}>
+                      <Plus className="mr-1.5 size-4" />
+                      Novo insumo
+                    </Button>
+                  )}
+                </div>
+
+                {ingredients.length === 0 ? (
+                  <ProfizaEmptyState
+                    icon={ChefHat}
+                    title="Nenhum insumo cadastrado"
+                    description="Cadastre ingredientes (pão, bacon, carne, queijo, massa) e vincule na ficha técnica dos produtos."
+                    actionLabel={
+                      hasPermission("products:write") ? "Cadastrar insumo" : undefined
+                    }
+                    onAction={
+                      hasPermission("products:write") ? openNewIngredient : undefined
+                    }
+                  />
+                ) : (
+                  <Card className="overflow-hidden rounded-[8px]">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead className="pl-6">Insumo</TableHead>
+                          <TableHead>Saldo atual</TableHead>
+                          <TableHead className="hidden sm:table-cell">Mínimo</TableHead>
+                          <TableHead>Status</TableHead>
+                          <TableHead className="hidden md:table-cell">
+                            Usado em
+                          </TableHead>
+                          <TableHead className="pr-4 text-right">Ações</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {ingredients.map((ing) => (
+                          <TableRow key={ing.id}>
+                            <TableCell className="pl-6">
+                              <p className="font-medium">{ing.name}</p>
+                              {ing.sku && (
+                                <p className="text-[11px] text-muted-foreground">
+                                  {ing.sku}
+                                </p>
+                              )}
+                            </TableCell>
+                            <TableCell className="font-semibold">
+                              {ing.stockQty} {ing.unitLabel}
+                            </TableCell>
+                            <TableCell className="hidden text-xs text-muted-foreground sm:table-cell">
+                              {ing.minStockQty} {ing.unitLabel}
+                            </TableCell>
+                            <TableCell>
+                              <Badge
+                                variant="outline"
+                                className={
+                                  ing.stockStatus === "OUT_OF_STOCK"
+                                    ? "border-red-200 bg-red-50 text-red-700 dark:border-red-900 dark:bg-red-950/60 dark:text-red-300"
+                                    : ing.stockStatus === "LOW_STOCK"
+                                      ? "border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-300"
+                                      : "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-300"
+                                }
+                              >
+                                {ing.stockStatus === "OUT_OF_STOCK"
+                                  ? "Zerado"
+                                  : ing.stockStatus === "LOW_STOCK"
+                                    ? "Estoque baixo"
+                                    : "Normal"}
+                              </Badge>
+                            </TableCell>
+                            <TableCell className="hidden max-w-[260px] truncate text-xs text-muted-foreground md:table-cell">
+                              {ing.linkedProducts.length > 0
+                                ? ing.linkedProducts
+                                    .map((lp) => `${lp.productName} (${lp.quantity}${ing.unitLabel})`)
+                                    .join(", ")
+                                : "Não vinculado"}
+                            </TableCell>
+                            <TableCell className="pr-4 text-right">
+                              <div className="inline-flex items-center gap-1">
+                                {hasPermission("stock:manage") && (
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-7 gap-1 px-2 text-xs"
+                                    onClick={() => {
+                                      setIngStockTarget(ing)
+                                      setIngMoveType("IN")
+                                      setIngMoveQty("10")
+                                    }}
+                                  >
+                                    <Boxes className="size-3.5" />
+                                    Estoque
+                                  </Button>
+                                )}
+                                {hasPermission("products:write") && (
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    className="size-7"
+                                    aria-label="Editar insumo"
+                                    onClick={() => openEditIngredient(ing)}
+                                  >
+                                    <Pencil className="size-3.5" />
+                                  </Button>
+                                )}
+                                {hasPermission("products:delete") && (
+                                  <ProfizaConfirmationDialog
+                                    trigger={
+                                      <Button
+                                        variant="ghost"
+                                        size="icon"
+                                        className="size-7 text-destructive hover:text-destructive"
+                                        aria-label="Remover insumo"
+                                      >
+                                        <Trash2 className="size-3.5" />
+                                      </Button>
+                                    }
+                                    title="Remover insumo"
+                                    description={`Remover "${ing.name}" do estoque de insumos e das fichas técnicas?`}
+                                    confirmLabel="Remover"
+                                    destructive
+                                    onConfirm={() => handleDeleteIngredient(ing)}
+                                  />
+                                )}
+                              </div>
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </Card>
                 )}
               </TabsContent>
 
@@ -802,8 +1123,86 @@ export default function ProductsPage() {
                 )}
               </TabsContent>
 
-              <TabsContent value="stock">
-                {stockMoves.length === 0 ? (
+              <TabsContent value="stock" className="space-y-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant={movesView === "ingredients" ? "default" : "outline"}
+                    onClick={() => setMovesView("ingredients")}
+                  >
+                    Insumos da cozinha ({ingredientMoves.length})
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant={movesView === "products" ? "default" : "outline"}
+                    onClick={() => setMovesView("products")}
+                  >
+                    Produtos acabados ({stockMoves.length})
+                  </Button>
+                </div>
+
+                {movesView === "ingredients" ? (
+                  ingredientMoves.length === 0 ? (
+                    <ProfizaEmptyState
+                      icon={ChefHat}
+                      title="Nenhuma movimentação de insumos"
+                      description="Assim que a cozinha iniciar o preparo de um pedido ou houver reposição de ingredientes, os registros aparecerão aqui em tempo real."
+                    />
+                  ) : (
+                    <Card className="overflow-hidden rounded-[8px]">
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead className="pl-6">Data</TableHead>
+                            <TableHead>Insumo</TableHead>
+                            <TableHead>Tipo</TableHead>
+                            <TableHead>Variação</TableHead>
+                            <TableHead>Saldo</TableHead>
+                            <TableHead className="pr-6">Motivo / Pedido</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {ingredientMoves.map((m) => (
+                            <TableRow key={m.id}>
+                              <TableCell className="pl-6 text-xs text-muted-foreground">
+                                {formatDateTimeBR(m.createdAt)}
+                              </TableCell>
+                              <TableCell className="font-medium">
+                                {m.ingredient.name}
+                              </TableCell>
+                              <TableCell>
+                                <Badge variant="outline">
+                                  {STOCK_MOVE_LABELS[m.type] || m.type}
+                                </Badge>
+                              </TableCell>
+                              <TableCell
+                                className={
+                                  m.quantityDelta >= 0
+                                    ? "font-semibold text-emerald-600"
+                                    : "font-semibold text-red-600"
+                                }
+                              >
+                                {m.quantityDelta >= 0
+                                  ? `+${m.quantityDelta}`
+                                  : m.quantityDelta}{" "}
+                                {m.ingredient.unitLabel}
+                              </TableCell>
+                              <TableCell className="text-xs">
+                                {m.previousQty} →{" "}
+                                <strong>
+                                  {m.newQty} {m.ingredient.unitLabel}
+                                </strong>
+                              </TableCell>
+                              <TableCell className="pr-6 text-xs text-muted-foreground">
+                                {m.reason || "—"}
+                              </TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    </Card>
+                  )
+                ) : stockMoves.length === 0 ? (
                   <ProfizaEmptyState
                     icon={Boxes}
                     title="Nenhuma movimentação registrada"
@@ -1049,6 +1448,105 @@ export default function ProductsPage() {
                   </div>
                 )}
               </div>
+
+              {ingredients.length > 0 && (
+                <div className="space-y-2 rounded-[8px] border p-3">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <label className="block text-xs font-semibold">
+                        Ficha técnica (insumos descontados na cozinha)
+                      </label>
+                      <p className="text-[11px] text-muted-foreground">
+                        Ex.: 1 un Pão Brioche + 1 un Hambúrguer + 80 g Bacon
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 gap-1 text-xs"
+                      onClick={() =>
+                        setPRecipe((prev) => [
+                          ...prev,
+                          { ingredientId: ingredients[0].id, quantity: "1" },
+                        ])
+                      }
+                    >
+                      <Plus className="size-3" />
+                      Insumo
+                    </Button>
+                  </div>
+                  {pRecipe.length > 0 && (
+                    <div className="space-y-1.5">
+                      {pRecipe.map((row, idx) => {
+                        const ing = ingredients.find((i) => i.id === row.ingredientId)
+                        return (
+                          <div
+                            key={idx}
+                            className="grid grid-cols-[1fr_90px_auto] items-center gap-1.5"
+                          >
+                            <Select
+                              value={row.ingredientId}
+                              onValueChange={(v) =>
+                                setPRecipe((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx
+                                      ? { ...item, ingredientId: v ?? item.ingredientId }
+                                      : item
+                                  )
+                                )
+                              }
+                            >
+                              <SelectTrigger className="h-8 text-xs">
+                                <SelectValue>
+                                  {ing
+                                    ? `${ing.name} (${ing.unitLabel})`
+                                    : "Selecione insumo"}
+                                </SelectValue>
+                              </SelectTrigger>
+                              <SelectContent>
+                                {ingredients.map((opt) => (
+                                  <SelectItem key={opt.id} value={opt.id}>
+                                    {opt.name} ({opt.unitLabel})
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                            <Input
+                              type="number"
+                              step="any"
+                              min={0.01}
+                              value={row.quantity}
+                              onChange={(e) =>
+                                setPRecipe((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx
+                                      ? { ...item, quantity: e.target.value }
+                                      : item
+                                  )
+                                )
+                              }
+                              className="h-8 text-xs"
+                              placeholder={ing?.unitLabel || "Qtd"}
+                            />
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              className="size-8 text-destructive"
+                              onClick={() =>
+                                setPRecipe((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                            >
+                              <Trash2 className="size-3.5" />
+                            </Button>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {modifierGroups.length > 0 && (
                 <div>
@@ -1345,6 +1843,154 @@ export default function ProductsPage() {
                 </Button>
                 <Button type="submit" disabled={saving}>
                   Salvar grupo
+                </Button>
+              </DialogFooter>
+            </form>
+          </DialogContent>
+        </Dialog>
+        {/* Ingredient Create/Edit Dialog */}
+        <Dialog open={ingDialogOpen} onOpenChange={setIngDialogOpen}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>
+                {editingIngredient ? "Editar insumo" : "Novo insumo da cozinha"}
+              </DialogTitle>
+              <DialogDescription>
+                Cadastre matérias-primas (pão, bacon, carne, queijo) para baixa automática durante o preparo.
+              </DialogDescription>
+            </DialogHeader>
+            <form className="space-y-3" onSubmit={handleSaveIngredient}>
+              <Input
+                required
+                value={ingName}
+                onChange={(e) => setIngName(e.target.value)}
+                placeholder="Nome do insumo (ex.: Bacon Artesanal Defumado) *"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <Input
+                  value={ingSku}
+                  onChange={(e) => setIngSku(e.target.value)}
+                  placeholder="Código / SKU (opcional)"
+                />
+                <Select value={ingUnit} onValueChange={(v) => setIngUnit(v ?? "UN")}>
+                  <SelectTrigger className="w-full">
+                    <SelectValue>
+                      {INGREDIENT_UNITS.find((u) => u.value === ingUnit)?.label || ingUnit}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {INGREDIENT_UNITS.map((u) => (
+                      <SelectItem key={u.value} value={u.value}>
+                        {u.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {!editingIngredient && (
+                  <div>
+                    <label className="mb-1 block text-xs font-medium">
+                      Saldo inicial
+                    </label>
+                    <Input
+                      type="number"
+                      step="any"
+                      min={0}
+                      value={ingStockQty}
+                      onChange={(e) => setIngStockQty(e.target.value)}
+                    />
+                  </div>
+                )}
+                <div>
+                  <label className="mb-1 block text-xs font-medium">
+                    Estoque mínimo (alerta)
+                  </label>
+                  <Input
+                    type="number"
+                    step="any"
+                    min={0}
+                    value={ingMinStock}
+                    onChange={(e) => setIngMinStock(e.target.value)}
+                  />
+                </div>
+              </div>
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setIngDialogOpen(false)}
+                >
+                  Cancelar
+                </Button>
+                <Button type="submit" disabled={saving}>
+                  {editingIngredient ? "Salvar alterações" : "Cadastrar insumo"}
+                </Button>
+              </DialogFooter>
+            </form>
+          </DialogContent>
+        </Dialog>
+
+        {/* Ingredient Stock Movement Dialog */}
+        <Dialog
+          open={Boolean(ingStockTarget)}
+          onOpenChange={(o) => !o && setIngStockTarget(null)}
+        >
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Movimentar estoque de insumo</DialogTitle>
+              <DialogDescription>
+                {ingStockTarget?.name} · Saldo atual: {ingStockTarget?.stockQty}{" "}
+                {ingStockTarget?.unitLabel}
+              </DialogDescription>
+            </DialogHeader>
+            <form className="space-y-3" onSubmit={handleIngredientStockSubmit}>
+              <Select
+                value={ingMoveType}
+                onValueChange={(v) =>
+                  setIngMoveType((v as "IN" | "OUT" | "ADJUSTMENT") ?? "IN")
+                }
+              >
+                <SelectTrigger className="w-full">
+                  <SelectValue>
+                    {ingMoveType === "IN"
+                      ? "Entrada / Compra (+)"
+                      : ingMoveType === "OUT"
+                        ? "Saída / Perda (-)"
+                        : "Ajuste direto (=)"}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="IN">Entrada / Compra (+)</SelectItem>
+                  <SelectItem value="OUT">Saída / Perda (-)</SelectItem>
+                  <SelectItem value="ADJUSTMENT">Ajuste direto (=)</SelectItem>
+                </SelectContent>
+              </Select>
+              <Input
+                type="number"
+                step="any"
+                required
+                min={ingMoveType === "ADJUSTMENT" ? 0 : 0.01}
+                value={ingMoveQty}
+                onChange={(e) => setIngMoveQty(e.target.value)}
+                placeholder={`Quantidade (${ingStockTarget?.unitLabel || "un"})`}
+              />
+              <Input
+                required
+                value={ingMoveReason}
+                onChange={(e) => setIngMoveReason(e.target.value)}
+                placeholder="Motivo (ex.: Compra fornecedor, inventário)"
+              />
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setIngStockTarget(null)}
+                >
+                  Cancelar
+                </Button>
+                <Button type="submit" disabled={saving}>
+                  Confirmar movimentação
                 </Button>
               </DialogFooter>
             </form>

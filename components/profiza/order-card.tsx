@@ -24,9 +24,11 @@ export interface ProfizaOrderSummary {
   totalCents: number
   notes?: string | null
   priority?: number
+  ingredientsDeductedAt?: string | null
   createdAt: string
   items: Array<{
     id: string
+    productId?: string | null
     productName: string
     variantName?: string | null
     quantity: number
@@ -34,6 +36,24 @@ export interface ProfizaOrderSummary {
     totalCents: number
     modifiers?: Array<{ name: string; priceCents: number; quantity?: number }>
     observations?: string | null
+  }>
+  payments?: Array<{
+    id: string
+    method: string
+    provider?: string
+    status: string
+    amountCents: number
+    receiptCode: string
+    confirmedVia?: string | null
+    paidAt: string | null
+    createdAt?: string | null
+  }>
+  recipeIngredients?: Array<{
+    ingredientId: string
+    name: string
+    unitLabel: string
+    quantity: number
+    stockQty: number
   }>
   statusHistory?: Array<{
     id: string

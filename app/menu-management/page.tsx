@@ -24,6 +24,7 @@ import { ProfizaLoadingState } from "@/components/profiza/loading-state"
 import { RequirePermission } from "@/components/profiza/require-permission"
 import { copyToClipboardSafe } from "@/lib/utils/download"
 import { useAuth } from "@/hooks/use-auth"
+import { useRealtimeEvents } from "@/hooks/use-realtime"
 
 const MENU_STATUS_LABELS: Record<string, string> = {
   DRAFT: "Rascunho",
@@ -105,7 +106,7 @@ const ACCENT_PALETTE = [
 ]
 
 export default function MenuManagementPage() {
-  const { hasPermission } = useAuth()
+  const { user, hasPermission } = useAuth()
   const canManage = hasPermission("menu:manage")
   const [data, setData] = React.useState<MenuDashboardData | null>(null)
   const [previewNonce, setPreviewNonce] = React.useState(0)
@@ -162,6 +163,23 @@ export default function MenuManagementPage() {
       cancelled = true
     }
   }, [loadData])
+
+  // Sync live metrics & preview without overwriting unsaved form fields
+  useRealtimeEvents((ev) => {
+    if (
+      ev.type === "catalog.updated" ||
+      ev.type === "stock.updated" ||
+      ev.type === "order.created" ||
+      ev.type === "order.status_changed" ||
+      ev.type === "menu.updated"
+    ) {
+      void apiFetch<MenuDashboardData>("/api/menu-management")
+        .then((res) => {
+          setData((prev) => (prev ? { ...prev, metrics: res.metrics } : res))
+        })
+        .catch(() => undefined)
+    }
+  }, Boolean(user))
 
   const uploadAsset = async (
     file: File | undefined,

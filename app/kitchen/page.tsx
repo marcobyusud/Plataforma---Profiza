@@ -19,6 +19,7 @@ import { toast } from "sonner"
 import { AppSidebar } from "@/components/layout/app-sidebar"
 import {
   ORIGIN_LABELS,
+  PAYMENT_METHOD_LABELS,
   type ProfizaOrderSummary,
 } from "@/components/profiza/order-card"
 import { ProfizaStatusBadge } from "@/components/profiza/status-badge"
@@ -162,7 +163,13 @@ export default function KitchenPage() {
       if (soundEnabled) playNewOrderChime()
       toast.info("Novo pedido na fila da cozinha!")
       void loadQueue()
-    } else if (ev.type === "kitchen.updated" || ev.type === "order.status_changed") {
+    } else if (
+      ev.type === "kitchen.updated" ||
+      ev.type === "order.status_changed" ||
+      ev.type === "order.updated" ||
+      ev.type === "payment.updated" ||
+      ev.type === "stock.updated"
+    ) {
       void loadQueue()
     }
   }, Boolean(user))
@@ -184,11 +191,20 @@ export default function KitchenPage() {
 
   const advanceOrder = async (order: ProfizaOrderSummary, toStatus: string) => {
     try {
-      await apiFetch(`/api/orders/${order.id}/status`, {
+      const res = await apiFetch<{
+        order?: {
+          deductedIngredients?: Array<{ name: string; consumedQty: number; unit: string }>
+        }
+      }>(`/api/orders/${order.id}/status`, {
         method: "PATCH",
         body: JSON.stringify({ toStatus, reason: "Atualizado no KDS Cozinha" }),
       })
-      toast.success(`Pedido ${order.code} atualizado!`)
+      const deductedCount = res.order?.deductedIngredients?.length ?? 0
+      toast.success(
+        deductedCount > 0
+          ? `Pedido ${order.code} em preparo · ${deductedCount} insumos retirados do estoque!`
+          : `Pedido ${order.code} atualizado!`
+      )
       await loadQueue()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Erro ao atualizar comanda.")
@@ -401,7 +417,7 @@ export default function KitchenPage() {
                                 </CardHeader>
 
                                 <CardContent className="space-y-3">
-                                  <div className="flex items-center justify-between text-xs">
+                                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                                     <span className="inline-flex items-center gap-1 text-muted-foreground">
                                       <Clock3 className="size-3.5" />
                                       Entrada {formatTimeBR(order.createdAt)} ·{" "}
@@ -410,6 +426,29 @@ export default function KitchenPage() {
                                         : "Entrega"}
                                     </span>
                                     <OrderElapsedBadge createdAt={order.createdAt} />
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <Badge
+                                      variant="outline"
+                                      className={
+                                        order.paymentStatus === "PAID"
+                                          ? "border-emerald-200 bg-emerald-50 text-[10px] text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-300"
+                                          : "border-amber-200 bg-amber-50 text-[10px] text-amber-700 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-300"
+                                      }
+                                    >
+                                      {order.paymentStatus === "PAID" ? "Pago" : "A pagar"} ·{" "}
+                                      {PAYMENT_METHOD_LABELS[order.paymentMethod] ||
+                                        order.paymentMethod}
+                                    </Badge>
+                                    {order.ingredientsDeductedAt && (
+                                      <Badge
+                                        variant="outline"
+                                        className="border-sky-200 bg-sky-50 text-[10px] text-sky-700 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-300"
+                                      >
+                                        Insumos baixados
+                                      </Badge>
+                                    )}
                                   </div>
 
                                   <div className="space-y-2 border-y py-2.5">
@@ -438,6 +477,23 @@ export default function KitchenPage() {
                                       </div>
                                     ))}
                                   </div>
+
+                                  {order.recipeIngredients &&
+                                    order.recipeIngredients.length > 0 && (
+                                      <div className="rounded bg-muted/50 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+                                        <span className="font-semibold text-foreground">
+                                          {order.ingredientsDeductedAt
+                                            ? "Insumos utilizados: "
+                                            : "Insumos da receita: "}
+                                        </span>
+                                        {order.recipeIngredients
+                                          .map(
+                                            (r) =>
+                                              `${r.quantity} ${r.unitLabel} ${r.name}`
+                                          )
+                                          .join(" · ")}
+                                      </div>
+                                    )}
 
                                   {order.notes && (
                                     <p className="rounded bg-blue-50 px-2 py-1 text-xs text-blue-800 dark:bg-blue-950/60 dark:text-blue-200">

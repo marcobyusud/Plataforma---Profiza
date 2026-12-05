@@ -9,7 +9,8 @@ import {
   resetPassword,
 } from "../lib/services/auth.service"
 import { createProduct, listProducts } from "../lib/services/catalog.service"
-import { createCustomer, anonymizeCustomerLgpd } from "../lib/services/customers.service"
+import { createIngredient, listIngredientMovements } from "../lib/services/ingredients.service"
+import { createCustomer, anonymizeCustomerLgpd, getCustomerDetail } from "../lib/services/customers.service"
 import {
   createOrder,
   getKitchenQueue,
@@ -26,11 +27,12 @@ import { processInboundWhatsAppEvent } from "../lib/services/whatsapp.service"
 import {
   confirmManualPayment,
   createCharge,
+  payOrderDirectly,
   refundPayment,
 } from "../lib/services/payments.service"
 import { getAnalyticsReport } from "../lib/services/reports.service"
 import { resolveActorFromToken } from "../lib/auth/session"
-import { OrderStatus, PaymentMethod, PaymentProvider } from "@prisma/client"
+import { IngredientUnit, OrderStatus, PaymentMethod, PaymentProvider } from "@prisma/client"
 
 let pgAvailable = false
 
@@ -91,13 +93,30 @@ describe("Integração End-to-End PostgreSQL + Prisma (14 fluxos críticos)", ()
     assert.ok(actor1 && actor2)
     assert.notEqual(actor1.tenantId, actor2.tenantId)
 
-    // 2. Product creation + Stock tracking
+    // 2. Product creation + Stock tracking + Kitchen Recipe BOM (Insumos)
+    const baconIng = await createIngredient(actor1, {
+      name: `Bacon QA ${Date.now()}`,
+      unit: IngredientUnit.G,
+      stockQty: 500,
+      minStockQty: 100,
+    })
+    const breadIng = await createIngredient(actor1, {
+      name: `Pão Brioche QA ${Date.now()}`,
+      unit: IngredientUnit.UN,
+      stockQty: 20,
+      minStockQty: 5,
+    })
+
     const prod = await createProduct(actor1, {
-      name: `Hambúrguer QA ${Date.now()}`,
+      name: `X-Bacon QA ${Date.now()}`,
       priceCents: 3500,
       stockQty: 5,
       minStockQty: 2,
       trackStock: true,
+      recipe: [
+        { ingredientId: baconIng.id, quantity: 80 },
+        { ingredientId: breadIng.id, quantity: 1 },
+      ],
     })
 
     // Tenant 2 MUST NOT see Tenant 1's product!
@@ -111,14 +130,20 @@ describe("Integração End-to-End PostgreSQL + Prisma (14 fluxos críticos)", ()
       email: `cliente_${Date.now()}@test.com`,
     })
 
-    // 4. Order creation (atomic stock decrement 5 -> 3) + Status transitions + Kitchen KDS
+    // 4. Order creation (atomic stock decrement 5 -> 3 + auto-linked PENDING payment)
     const { order } = await createOrder(actor1, {
       customerId: cust.id,
       customerName: cust.name,
-      paymentMethod: PaymentMethod.PIX,
+      paymentMethod: PaymentMethod.ON_DELIVERY,
       items: [{ productId: prod.id, quantity: 2 }],
     })
     assert.equal(order.subtotalCents, 7000)
+    assert.equal(order.paymentStatus, "PENDING")
+    assert.equal(order.payments.length, 1)
+
+    // Customer detail immediately reflects pending debt (devendo, including delivery fee)
+    const custBeforePay = await getCustomerDetail(actor1.tenantId, cust.id)
+    assert.equal(custBeforePay.pendingBalanceCents, order.totalCents)
 
     const updatedProd = await prisma.product.findUnique({ where: { id: prod.id } })
     assert.equal(updatedProd?.stockQty, 3)
@@ -127,20 +152,59 @@ describe("Integração End-to-End PostgreSQL + Prisma (14 fluxos críticos)", ()
     const t2Orders = await listOrders(actor2.tenantId, { search: order.code })
     assert.equal(t2Orders.items.length, 0, "Isolamento multi-tenant violado em pedidos")
 
-    // Transition -> CONFIRMED -> PREPARING -> READY
+    // Before PREPARING, kitchen ingredients have NOT been deducted yet
+    const baconBeforeKitchen = await prisma.ingredient.findUnique({ where: { id: baconIng.id } })
+    assert.equal(Number(baconBeforeKitchen?.stockQty), 500)
+
+    // Transition -> CONFIRMED -> PREPARING (Kitchen starts preparing -> deducts 2x80g bacon & 2x1 bread!)
     await transitionOrderStatus(actor1, order.id, { toStatus: OrderStatus.CONFIRMED })
-    await transitionOrderStatus(actor1, order.id, { toStatus: OrderStatus.PREPARING })
+    const prepOrder = await transitionOrderStatus(actor1, order.id, { toStatus: OrderStatus.PREPARING })
+    assert.ok(prepOrder.ingredientsDeductedAt)
+
+    const baconAfterKitchen = await prisma.ingredient.findUnique({ where: { id: baconIng.id } })
+    const breadAfterKitchen = await prisma.ingredient.findUnique({ where: { id: breadIng.id } })
+    assert.equal(Number(baconAfterKitchen?.stockQty), 340, "Bacon deve reduzir 500g -> 340g na cozinha")
+    assert.equal(Number(breadAfterKitchen?.stockQty), 18, "Pão deve reduzir 20 -> 18 un na cozinha")
+
+    const ingMoves = await listIngredientMovements(actor1.tenantId, baconIng.id)
+    assert.ok(ingMoves.items.some((m) => m.orderCode === order.code && m.type === "KITCHEN_USAGE"))
+
     const kds = await getKitchenQueue(actor1.tenantId)
     assert.ok(kds.active.some((o) => o.id === order.id))
 
-    // 5. Payments creation + confirmation + refund
-    const { payment } = await createCharge(actor1, {
-      orderId: order.id,
+    // 5. Direct payment sync (Devendo ON_DELIVERY -> Pago CREDIT_CARD) + refund
+    const paidRecord = await payOrderDirectly(actor1, order.id, {
+      method: PaymentMethod.CREDIT_CARD,
+      note: "Maquininha QA",
+    })
+    assert.equal(paidRecord.status, "APPROVED")
+    assert.equal(paidRecord.method, PaymentMethod.CREDIT_CARD)
+
+    const orderAfterPay = await prisma.order.findUnique({ where: { id: order.id } })
+    assert.equal(orderAfterPay?.paymentStatus, "PAID")
+    assert.equal(orderAfterPay?.paymentMethod, PaymentMethod.CREDIT_CARD)
+
+    const custAfterPay = await getCustomerDetail(actor1.tenantId, cust.id)
+    assert.equal(custAfterPay.pendingBalanceCents, 0, "Saldo devedor deve zerar após pagamento")
+
+    await refundPayment(actor1, paidRecord.id, { reason: "Teste automatizado de estorno" })
+
+    // Verify manual createCharge + confirmManualPayment also still works cleanly
+    const { order: order2 } = await createOrder(actor1, {
+      customerId: cust.id,
+      customerName: cust.name,
+      paymentMethod: PaymentMethod.PIX,
+      items: [{ productId: prod.id, quantity: 1 }],
+    })
+    const { payment: charge2 } = await createCharge(actor1, {
+      orderId: order2.id,
       method: PaymentMethod.CASH,
       provider: PaymentProvider.MANUAL,
     })
-    await confirmManualPayment(actor1, payment.id)
-    await refundPayment(actor1, payment.id, { reason: "Teste automatizado de estorno" })
+    await confirmManualPayment(actor1, charge2.id, { method: PaymentMethod.PIX })
+    const order2After = await prisma.order.findUnique({ where: { id: order2.id } })
+    assert.equal(order2After?.paymentStatus, "PAID")
+    assert.equal(order2After?.paymentMethod, PaymentMethod.PIX)
 
     // 6. E-Cardápio -> Cart -> Handoff -> WhatsApp Chatbot -> Explicit Confirm (Idempotent)
     const pubMenu = await getPublicMenuBySlug("urban-table")

@@ -49,6 +49,7 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { useAuth } from "@/hooks/use-auth"
+import { useRealtimeEvents } from "@/hooks/use-realtime"
 import { apiFetch } from "@/lib/api-client"
 import { formatBRL, getInitials } from "@/lib/utils/format"
 
@@ -62,6 +63,8 @@ interface CustomerRow {
   isBlocked: boolean
   isRecurring: boolean
   ordersCount: number
+  unpaidOrdersCount?: number
+  pendingBalanceCents?: number
   totalSpentCents: number
   avgTicketCents: number
   lastOrderAt: string | null
@@ -77,7 +80,7 @@ const SEGMENT_LABELS: Record<string, string> = {
 }
 
 export default function CustomersPage() {
-  const { hasPermission } = useAuth()
+  const { user, hasPermission } = useAuth()
   const [customers, setCustomers] = React.useState<CustomerRow[]>([])
   const [pagination, setPagination] = React.useState({
     page: 1,
@@ -146,7 +149,7 @@ export default function CustomersPage() {
     }
   }, [loadCustomers])
 
-  const openDetail = async (id: string) => {
+  const openDetail = React.useCallback(async (id: string) => {
     try {
       const res = await apiFetch<{ customer: CustomerDetailData }>(
         `/api/customers/${id}`
@@ -156,7 +159,24 @@ export default function CustomersPage() {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Erro ao abrir cliente.")
     }
-  }
+  }, [])
+
+  // Real-time sync across orders, payments, customers & WhatsApp
+  useRealtimeEvents((ev) => {
+    if (
+      ev.type === "customer.updated" ||
+      ev.type === "order.created" ||
+      ev.type === "order.updated" ||
+      ev.type === "order.status_changed" ||
+      ev.type === "payment.updated" ||
+      ev.type === "whatsapp.message"
+    ) {
+      void loadCustomers(pagination.page)
+      if (detailOpen && selectedDetail) {
+        void openDetail(selectedDetail.id)
+      }
+    }
+  }, Boolean(user))
 
   const openCreateModal = () => {
     setEditingCustomerId(null)
@@ -397,7 +417,15 @@ export default function CustomersPage() {
                             </TableCell>
                             <TableCell>{c.ordersCount}</TableCell>
                             <TableCell className="font-semibold">
-                              {formatBRL(c.totalSpentCents)}
+                              <div>{formatBRL(c.totalSpentCents)}</div>
+                              {(c.pendingBalanceCents ?? 0) > 0 && (
+                                <Badge
+                                  variant="outline"
+                                  className="mt-0.5 border-amber-300 bg-amber-50 px-1.5 py-0 text-[10px] text-amber-800 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-300"
+                                >
+                                  Devendo {formatBRL(c.pendingBalanceCents ?? 0)}
+                                </Badge>
+                              )}
                             </TableCell>
                             <TableCell className="hidden text-muted-foreground md:table-cell">
                               {formatBRL(c.avgTicketCents)}
@@ -485,6 +513,27 @@ export default function CustomersPage() {
                       err instanceof Error
                         ? err.message
                         : "Não foi possível atualizar o status do cliente."
+                    )
+                  }
+                }
+              : undefined
+          }
+          onPayOrder={
+            hasPermission("payments:confirm")
+              ? async (orderId, method) => {
+                  try {
+                    await apiFetch(`/api/orders/${orderId}/pay`, {
+                      method: "POST",
+                      body: JSON.stringify({ method }),
+                    })
+                    toast.success("Pagamento registrado! Pedido atualizado para Pago.")
+                    if (selectedDetail) await openDetail(selectedDetail.id)
+                    await loadCustomers(pagination.page)
+                  } catch (err) {
+                    toast.error(
+                      err instanceof Error
+                        ? err.message
+                        : "Erro ao registrar pagamento."
                     )
                   }
                 }

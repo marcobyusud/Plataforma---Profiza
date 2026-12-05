@@ -40,6 +40,14 @@ export interface ProfizaProductItem {
     name: string
     required: boolean
   }>
+  recipe?: Array<{
+    ingredientId: string
+    ingredientName: string
+    unit: string
+    unitLabel: string
+    quantity: number
+    stockQty: number
+  }>
 }
 
 interface ProfizaProductCardProps {
@@ -153,6 +161,9 @@ export function ProfizaProductCard({
             {product.variants.length > 0 && <div>{product.variants.length} var.</div>}
             {product.modifierGroups.length > 0 && (
               <div>{product.modifierGroups.length} adic.</div>
+            )}
+            {product.recipe && product.recipe.length > 0 && (
+              <div className="text-primary">{product.recipe.length} insumos</div>
             )}
           </div>
         </div>

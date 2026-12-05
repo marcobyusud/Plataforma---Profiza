@@ -13,6 +13,7 @@ import {
 import { hashPassword } from "../lib/security/crypto"
 import { normalizePhone } from "../lib/utils/format"
 import { DEFAULT_ROLE_MATRIX } from "../lib/services/rbac-definitions"
+import { ensureDefaultIngredientsForTenant } from "../lib/services/ingredients.service"
 
 const prisma = new PrismaClient()
 
@@ -61,6 +62,11 @@ export async function runSeed(client: PrismaClient = prisma) {
 
   const existingTenants = await client.tenant.count()
   if (existingTenants > 0) {
+    // Ensure existing Urban Table demo tenant has default ingredients & recipe BOM populated
+    const urban = await client.tenant.findUnique({ where: { slug: "urban-table" } })
+    if (urban) {
+      await ensureDefaultIngredientsForTenant(client, urban.id)
+    }
     console.log("Seed ignorado: banco PostgreSQL já possui tenants cadastrados.")
     return { seeded: false }
   }
@@ -828,6 +834,9 @@ export async function runSeed(client: PrismaClient = prisma) {
         metadataJson: { source: "prisma-seed" },
       },
     })
+
+    // Default kitchen ingredients & Ficha Técnica (Recipe BOM) for Urban Table
+    await ensureDefaultIngredientsForTenant(tx, tenant1.id)
   })
 
   console.log("Seed PostgreSQL concluído com sucesso! (Urban Table + Bistrô Paulista)")

@@ -486,32 +486,59 @@ export async function createCharge(
   const feeCents = estimateFeeCents(input.method, amountCents)
   const receiptCode = generateReferenceCode("PAY")
 
-  const payment = await prisma.payment.create({
-    data: {
-      tenantId: actor.tenantId,
-      orderId: order.id,
-      customerId: order.customerId,
-      provider,
-      externalId,
-      idempotencyKey,
-      method: input.method,
-      status: PaymentStatus.PENDING,
-      amount: centsToDecimal(amountCents),
-      feeAmount: centsToDecimal(feeCents),
-      netAmount: centsToDecimal(Math.max(0, amountCents - feeCents)),
-      pixQrCode,
-      pixCopyPaste,
-      checkoutUrl,
-      receiptCode,
-      rawMetadataJson: rawMetadata as Prisma.InputJsonValue,
-      expiresAt: new Date(Date.now() + 30 * 60 * 1000),
-    },
+  const payment = await prisma.$transaction(async (tx) => {
+    // Replace any open automatic manual placeholder so /payments doesn't double-count pending totals
+    await tx.payment.updateMany({
+      where: {
+        tenantId: actor.tenantId,
+        orderId: order.id,
+        provider: PaymentProvider.MANUAL,
+        status: PaymentStatus.PENDING,
+      },
+      data: { status: PaymentStatus.CANCELLED },
+    })
+
+    const created = await tx.payment.create({
+      data: {
+        tenantId: actor.tenantId,
+        orderId: order.id,
+        customerId: order.customerId,
+        provider,
+        externalId,
+        idempotencyKey,
+        method: input.method,
+        status: PaymentStatus.PENDING,
+        amount: centsToDecimal(amountCents),
+        feeAmount: centsToDecimal(feeCents),
+        netAmount: centsToDecimal(Math.max(0, amountCents - feeCents)),
+        pixQrCode,
+        pixCopyPaste,
+        checkoutUrl,
+        receiptCode,
+        rawMetadataJson: rawMetadata as Prisma.InputJsonValue,
+        expiresAt: new Date(Date.now() + 30 * 60 * 1000),
+      },
+    })
+
+    // Sync preferred payment method on the linked order
+    if (order.paymentStatus !== OrderPaymentStatus.PAID) {
+      await tx.order.update({
+        where: { id: order.id },
+        data: { paymentMethod: input.method },
+      })
+    }
+
+    return created
   })
 
   publishRealtimeEvent(actor.tenantId, "payment.updated", {
     paymentId: payment.id,
     orderId: order.id,
     status: payment.status,
+  })
+  publishRealtimeEvent(actor.tenantId, "order.updated", {
+    orderId: order.id,
+    paymentMethod: input.method,
   })
 
   await recordAuditLog({
@@ -734,7 +761,12 @@ export async function processPaymentWebhook(input: {
       })
       await tx.order.update({
         where: { id: payment.orderId },
-        data: { paymentStatus: nextOrderPayStatus! },
+        data: {
+          paymentStatus: nextOrderPayStatus!,
+          ...(nextStatus === PaymentStatus.APPROVED
+            ? { paymentMethod: payment.method }
+            : {}),
+        },
       })
       await tx.webhookEvent.update({
         where: {
@@ -749,15 +781,31 @@ export async function processPaymentWebhook(input: {
       orderId: payment.orderId,
       status: nextStatus,
     })
+    publishRealtimeEvent(payment.tenantId, "order.updated", {
+      orderId: payment.orderId,
+      paymentStatus: nextOrderPayStatus,
+    })
+    publishRealtimeEvent(payment.tenantId, "kitchen.updated", {
+      orderId: payment.orderId,
+    })
+    publishRealtimeEvent(payment.tenantId, "customer.updated", {
+      customerId: payment.customerId,
+    })
   }
 
   return { processed: true, paymentId: payment.id, status: nextStatus }
 }
 
 /**
- * Operator confirmation for cash / on-delivery / on-pickup / manual reconciled charges.
+ * Operator confirmation for cash / pix / card machine / on-delivery / on-pickup payments.
+ * Updates BOTH the Payment record and the linked Order (`paymentStatus: PAID` + actual `paymentMethod`),
+ * and broadcasts realtime events to all pages (`/orders`, `/payments`, `/kitchen`, `/customers`, `/reports`, `/`).
  */
-export async function confirmManualPayment(actor: ActorContext, paymentId: string) {
+export async function confirmManualPayment(
+  actor: ActorContext,
+  paymentId: string,
+  input?: { method?: PaymentMethod; note?: string | null }
+) {
   const existing = await prisma.payment.findFirst({
     where: { id: paymentId, tenantId: actor.tenantId },
   })
@@ -773,18 +821,48 @@ export async function confirmManualPayment(actor: ActorContext, paymentId: strin
     throw new ConflictError("Este pagamento já foi confirmado.")
   }
 
+  const actualMethod = input?.method ?? existing.method
+  const amountCents = decimalToCents(existing.amount)
+  const feeCents = estimateFeeCents(actualMethod, amountCents)
+  const existingMeta =
+    existing.rawMetadataJson && typeof existing.rawMetadataJson === "object"
+      ? (existing.rawMetadataJson as Record<string, unknown>)
+      : {}
+  const nextMeta = {
+    ...existingMeta,
+    ...(input?.note?.trim() ? { operatorNote: input.note.trim().slice(0, 300) } : {}),
+    confirmedBy: actor.name,
+  }
+
   const updated = await prisma.$transaction(async (tx) => {
     const p = await tx.payment.update({
       where: { id: existing.id },
       data: {
+        method: actualMethod,
+        feeAmount: centsToDecimal(feeCents),
+        netAmount: centsToDecimal(Math.max(0, amountCents - feeCents)),
         status: PaymentStatus.APPROVED,
         confirmedVia: `MANUAL_OPERATOR:${actor.email}`,
         paidAt: new Date(),
+        rawMetadataJson: nextMeta as Prisma.InputJsonValue,
       },
+    })
+    // Cancel any other leftover pending payments for this same order
+    await tx.payment.updateMany({
+      where: {
+        tenantId: actor.tenantId,
+        orderId: existing.orderId,
+        id: { not: existing.id },
+        status: { in: [PaymentStatus.PENDING, PaymentStatus.PROCESSING] },
+      },
+      data: { status: PaymentStatus.CANCELLED },
     })
     await tx.order.update({
       where: { id: existing.orderId },
-      data: { paymentStatus: OrderPaymentStatus.PAID },
+      data: {
+        paymentStatus: OrderPaymentStatus.PAID,
+        paymentMethod: actualMethod,
+      },
     })
     return p
   })
@@ -793,6 +871,18 @@ export async function confirmManualPayment(actor: ActorContext, paymentId: strin
     paymentId: updated.id,
     orderId: updated.orderId,
     status: updated.status,
+    method: actualMethod,
+  })
+  publishRealtimeEvent(actor.tenantId, "order.updated", {
+    orderId: updated.orderId,
+    paymentStatus: OrderPaymentStatus.PAID,
+    paymentMethod: actualMethod,
+  })
+  publishRealtimeEvent(actor.tenantId, "kitchen.updated", {
+    orderId: updated.orderId,
+  })
+  publishRealtimeEvent(actor.tenantId, "customer.updated", {
+    customerId: updated.customerId,
   })
 
   await recordAuditLog({
@@ -803,9 +893,122 @@ export async function confirmManualPayment(actor: ActorContext, paymentId: strin
     entityType: "PAYMENT",
     entityId: updated.id,
     ipAddress: actor.ipAddress,
+    metadata: { orderId: updated.orderId, method: actualMethod, note: input?.note ?? null },
   })
 
   return updated
+}
+
+/**
+ * Pays an order directly from `/orders` or `/customers` drawer:
+ * finds any pending manual payment for the order (or creates a new one), marks it APPROVED
+ * with the chosen payment method (Pix, Cartão de Crédito/Débito, Dinheiro), and updates
+ * the order from PENDING (devendo) to PAID (pago) across all screens in real time.
+ */
+export async function payOrderDirectly(
+  actor: ActorContext,
+  orderId: string,
+  input: { method: PaymentMethod; note?: string | null }
+) {
+  const order = await prisma.order.findFirst({
+    where: { id: orderId, tenantId: actor.tenantId, deletedAt: null },
+    include: {
+      payments: { orderBy: { createdAt: "desc" } },
+    },
+  })
+  if (!order) throw new NotFoundError("Pedido não encontrado.")
+  if (order.status === "CANCELLED") {
+    throw new ValidationError("Não é possível registrar pagamento para um pedido cancelado.")
+  }
+  if (order.paymentStatus === OrderPaymentStatus.PAID) {
+    throw new ConflictError("Este pedido já está marcado como pago.")
+  }
+
+  const pendingManual = order.payments.find(
+    (p) => p.provider === PaymentProvider.MANUAL && p.status === PaymentStatus.PENDING
+  )
+  if (pendingManual) {
+    return confirmManualPayment(actor, pendingManual.id, input)
+  }
+
+  const amountCents = decimalToCents(order.total)
+  const feeCents = estimateFeeCents(input.method, amountCents)
+  const receiptCode = generateReferenceCode("PAY")
+
+  const created = await prisma.$transaction(async (tx) => {
+    await tx.payment.updateMany({
+      where: {
+        tenantId: actor.tenantId,
+        orderId: order.id,
+        status: { in: [PaymentStatus.PENDING, PaymentStatus.PROCESSING] },
+      },
+      data: { status: PaymentStatus.CANCELLED },
+    })
+
+    const p = await tx.payment.create({
+      data: {
+        tenantId: actor.tenantId,
+        orderId: order.id,
+        customerId: order.customerId,
+        provider: PaymentProvider.MANUAL,
+        idempotencyKey: `direct_pay_${order.id}_${Date.now()}`,
+        method: input.method,
+        status: PaymentStatus.APPROVED,
+        amount: centsToDecimal(amountCents),
+        feeAmount: centsToDecimal(feeCents),
+        netAmount: centsToDecimal(Math.max(0, amountCents - feeCents)),
+        receiptCode,
+        confirmedVia: `MANUAL_OPERATOR:${actor.email}`,
+        paidAt: new Date(),
+        rawMetadataJson: {
+          source: "DIRECT_ORDER_PAYMENT",
+          confirmedBy: actor.name,
+          ...(input.note?.trim() ? { operatorNote: input.note.trim().slice(0, 300) } : {}),
+        },
+      },
+    })
+
+    await tx.order.update({
+      where: { id: order.id },
+      data: {
+        paymentStatus: OrderPaymentStatus.PAID,
+        paymentMethod: input.method,
+      },
+    })
+
+    return p
+  })
+
+  publishRealtimeEvent(actor.tenantId, "payment.updated", {
+    paymentId: created.id,
+    orderId: order.id,
+    status: created.status,
+    method: input.method,
+  })
+  publishRealtimeEvent(actor.tenantId, "order.updated", {
+    orderId: order.id,
+    paymentStatus: OrderPaymentStatus.PAID,
+    paymentMethod: input.method,
+  })
+  publishRealtimeEvent(actor.tenantId, "kitchen.updated", {
+    orderId: order.id,
+  })
+  publishRealtimeEvent(actor.tenantId, "customer.updated", {
+    customerId: order.customerId,
+  })
+
+  await recordAuditLog({
+    tenantId: actor.tenantId,
+    actorUserId: actor.userId,
+    actorEmail: actor.email,
+    action: "ORDER_PAID_DIRECT",
+    entityType: "PAYMENT",
+    entityId: created.id,
+    ipAddress: actor.ipAddress,
+    metadata: { orderId: order.id, method: input.method, amountCents, note: input.note ?? null },
+  })
+
+  return created
 }
 
 export async function refundPayment(
@@ -954,6 +1157,13 @@ export async function refundPayment(
     paymentId: precheck.id,
     orderId: precheck.orderId,
     status: result.payment.status,
+  })
+  publishRealtimeEvent(actor.tenantId, "order.updated", {
+    orderId: precheck.orderId,
+    paymentStatus: result.payment.status,
+  })
+  publishRealtimeEvent(actor.tenantId, "customer.updated", {
+    customerId: precheck.customerId,
   })
 
   await recordAuditLog({

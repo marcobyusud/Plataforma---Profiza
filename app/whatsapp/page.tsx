@@ -238,7 +238,13 @@ export default function WhatsAppPage() {
   }, [selectedId, loadDetail])
 
   useRealtimeEvents((ev) => {
-    if (ev.type.startsWith("whatsapp.")) {
+    if (
+      ev.type.startsWith("whatsapp.") ||
+      ev.type === "order.created" ||
+      ev.type === "order.status_changed" ||
+      ev.type === "payment.updated" ||
+      ev.type === "customer.updated"
+    ) {
       void loadConversations()
       if (selectedId) void loadDetail(selectedId)
     }

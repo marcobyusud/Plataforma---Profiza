@@ -5,6 +5,7 @@ import { sanitizeText } from "../utils/format"
 import type { ActorContext } from "../auth/session"
 import { createNotification, recordAuditLog } from "./audit.service"
 import { publishRealtimeEvent } from "../realtime/event-bus"
+import { INGREDIENT_UNIT_LABELS } from "./ingredients.service"
 
 // =============================================================================
 // CATEGORIES
@@ -167,6 +168,14 @@ export async function listProducts(
             },
           },
         },
+        ingredients: {
+          where: { ingredient: { deletedAt: null } },
+          include: {
+            ingredient: {
+              select: { id: true, name: true, unit: true, stockQty: true },
+            },
+          },
+        },
       },
     }),
   ])
@@ -226,6 +235,14 @@ export async function listProducts(
           maxQuantity: m.maxQuantity,
         })),
       })),
+      recipe: p.ingredients.map((pi) => ({
+        ingredientId: pi.ingredientId,
+        ingredientName: pi.ingredient.name,
+        unit: pi.ingredient.unit,
+        unitLabel: INGREDIENT_UNIT_LABELS[pi.ingredient.unit],
+        quantity: Number(pi.quantity.toString()),
+        stockQty: Number(pi.ingredient.stockQty.toString()),
+      })),
       createdAt: p.createdAt.toISOString(),
       updatedAt: p.updatedAt.toISOString(),
     }
@@ -271,6 +288,7 @@ export interface ProductUpsertInput {
     sku?: string
   }>
   modifierGroupIds?: string[]
+  recipe?: Array<{ ingredientId: string; quantity: number }>
 }
 
 export async function createProduct(
@@ -358,6 +376,26 @@ export async function createProduct(
       }
     }
 
+    if (input.recipe && input.recipe.length > 0) {
+      const uniqueIds = Array.from(new Set(input.recipe.map((r) => r.ingredientId)))
+      const validIngredients = await tx.ingredient.findMany({
+        where: { id: { in: uniqueIds }, tenantId: actor.tenantId, deletedAt: null },
+        select: { id: true },
+      })
+      const validSet = new Set(validIngredients.map((i) => i.id))
+      const rows = input.recipe
+        .filter((r) => validSet.has(r.ingredientId) && r.quantity > 0)
+        .map((r) => ({
+          tenantId: actor.tenantId,
+          productId: created.id,
+          ingredientId: r.ingredientId,
+          quantity: new Prisma.Decimal(Number(r.quantity).toFixed(3)),
+        }))
+      if (rows.length > 0) {
+        await tx.productIngredient.createMany({ data: rows, skipDuplicates: true })
+      }
+    }
+
     if ((input.stockQty ?? 0) > 0) {
       await tx.stockMovement.create({
         data: {
@@ -383,6 +421,14 @@ export async function createProduct(
     })
 
     return created
+  })
+
+  publishRealtimeEvent(actor.tenantId, "catalog.updated", {
+    entity: "product",
+    id: product.id,
+  })
+  publishRealtimeEvent(actor.tenantId, "stock.updated", {
+    productId: product.id,
   })
 
   await recordAuditLog({
@@ -519,6 +565,31 @@ export async function updateProduct(
       }
     }
 
+    if (input.recipe !== undefined) {
+      await tx.productIngredient.deleteMany({
+        where: { productId: existing.id, tenantId: actor.tenantId },
+      })
+      if (input.recipe.length > 0) {
+        const uniqueIds = Array.from(new Set(input.recipe.map((r) => r.ingredientId)))
+        const validIngredients = await tx.ingredient.findMany({
+          where: { id: { in: uniqueIds }, tenantId: actor.tenantId, deletedAt: null },
+          select: { id: true },
+        })
+        const validSet = new Set(validIngredients.map((i) => i.id))
+        const rows = input.recipe
+          .filter((r) => validSet.has(r.ingredientId) && r.quantity > 0)
+          .map((r) => ({
+            tenantId: actor.tenantId,
+            productId: existing.id,
+            ingredientId: r.ingredientId,
+            quantity: new Prisma.Decimal(Number(r.quantity).toFixed(3)),
+          }))
+        if (rows.length > 0) {
+          await tx.productIngredient.createMany({ data: rows, skipDuplicates: true })
+        }
+      }
+    }
+
     await tx.productAuditLog.create({
       data: {
         tenantId: actor.tenantId,
@@ -534,6 +605,11 @@ export async function updateProduct(
     })
 
     return prod
+  })
+
+  publishRealtimeEvent(actor.tenantId, "catalog.updated", {
+    entity: "product",
+    id: existing.id,
   })
 
   await recordAuditLog({
@@ -558,6 +634,11 @@ export async function deleteProduct(actor: ActorContext, productId: string) {
   await prisma.product.update({
     where: { id: existing.id },
     data: { active: false, available: false, deletedAt: new Date() },
+  })
+
+  publishRealtimeEvent(actor.tenantId, "catalog.updated", {
+    entity: "product",
+    id: existing.id,
   })
 
   await recordAuditLog({
@@ -646,6 +727,12 @@ export async function adjustProductStock(
     })
 
     return { product: updated, movement }
+  })
+
+  publishRealtimeEvent(actor.tenantId, "stock.updated", {
+    productId: result.product.id,
+    name: result.product.name,
+    stockQty: result.product.stockQty,
   })
 
   if (result.product.trackStock && result.product.stockQty <= result.product.minStockQty) {
